@@ -1,3 +1,4 @@
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +50,7 @@ typedef struct {
 } param_t;
 
 enum { P_BYP_LEAD, P_SSV_TO_PRV, P_PRV_DEAD, P_MOTOR, P_BYP_GAP, P_PULLIN, P_HOLD, P_FAST_OFF,
-       P_EVENT_US, P_SSV_SWAP, P_DWELL, P_CYCLES, P_P_HZ, P_P_POST, P_P_LOG, NUM_PARAMS };
+       P_EVENT_US, P_SSV_SWAP, P_DWELL, P_CYCLES, P_P_HZ, P_P_POST, P_P_LOG, P_PRV_DUTY, NUM_PARAMS };
 
 static param_t params[NUM_PARAMS] = {
     [P_BYP_LEAD]   = {"byp_lead",   DEF_BYP_LEAD_MS, 0, 5000, "ms, bypass closed -> SSV shift"},
@@ -67,6 +68,7 @@ static param_t params[NUM_PARAMS] = {
     [P_P_HZ]       = {"p_hz",       DEF_P_HZ, 10, 5000, "Hz, pressure logging rate during sequences"},
     [P_P_POST]     = {"p_post",     DEF_P_POST_MS, 0, 10000, "ms, keep logging after a sequence ends"},
     [P_P_LOG]      = {"p_log",      1, 0, 1, "1: log pressure during sequences and print CSV"},
+    [P_PRV_DUTY]   = {"prv_duty",   DEF_PRV_DUTY_PCT, 5, PRV_DUTY_LIMIT, "% PRV coil duty, always (no pull-in); max set by supply V"},
 };
 #define PRM(i) (params[i].value)
 
@@ -110,12 +112,22 @@ static bool dir_on_level(coil_id_t id) {
     return inv ? !DIR_FWD_LEVEL : DIR_FWD_LEVEL;
 }
 
+// PRV is a Vickers KFDG4V-3 proportional valve used on/off: its coils (1.87 ohm,
+// 2.7 A max) must never see the full supply. Every PRV drive (switch-on, hold,
+// fast-off pulse) is clamped to prv_duty, which is itself clamped to PRV_DUTY_LIMIT.
+static bool is_prv(coil_id_t id) { return id == COIL_PRV_A || id == COIL_PRV_B; }
+
+static uint coil_duty(coil_id_t id, uint pct) {
+    if (is_prv(id) && pct > (uint)PRM(P_PRV_DUTY)) pct = (uint)PRM(P_PRV_DUTY);
+    return pct;
+}
+
 static void coil_set(coil_id_t id, bool on, uint64_t now) {
     coil_t *c = &coils[id];
     if (on) {
         c->fast_off = false;
         gpio_put(c->dir_pin, dir_on_level(id));
-        pwm_pct(c->pwm_pin, 100);
+        pwm_pct(c->pwm_pin, coil_duty(id, 100));
         c->on = true;
         c->holding = false;
         c->t_on_us = now;
@@ -126,7 +138,7 @@ static void coil_set(coil_id_t id, bool on, uint64_t now) {
         if (was_on && PRM(P_FAST_OFF) > 0) {
             // Drive reverse voltage briefly to collapse the coil current faster.
             gpio_put(c->dir_pin, !dir_on_level(id));
-            pwm_pct(c->pwm_pin, 100);
+            pwm_pct(c->pwm_pin, coil_duty(id, 100));
             c->fast_off = true;
             c->t_fast_off_end_us = now + (uint64_t)PRM(P_FAST_OFF) * 1000u;
         } else if (!c->fast_off) {
@@ -151,6 +163,7 @@ static void coils_service(uint64_t now) {
             gpio_put(c->dir_pin, DIR_FWD_LEVEL);
             c->fast_off = false;
         }
+        if (is_prv((coil_id_t)i)) continue;   // PRV runs at prv_duty throughout
         if (c->on && !c->holding && PRM(P_HOLD) < 100 &&
             now - c->t_on_us >= (uint64_t)PRM(P_PULLIN) * 1000u) {
             pwm_pct(c->pwm_pin, (uint)PRM(P_HOLD));
@@ -568,7 +581,10 @@ static void print_help(void) {
 }
 
 static void print_status(void) {
-    printf("\nPRV rail %s | SSV %s | bypass %s | Pololu FLT %s\n", pos_name(prv_pos()),
+    printf("\nPRV coils: %.2f ohm, %.1f A max, %.1f V supply -> duty limit %d %% (%.2f A cold at prv_duty)\n",
+           (double)PRV_COIL_OHM, (double)PRV_COIL_MAX_A, (double)COIL_SUPPLY_V, PRV_DUTY_LIMIT,
+           (double)(PRM(P_PRV_DUTY) / 100.0f * COIL_SUPPLY_V / PRV_COIL_OHM));
+    printf("PRV rail %s | SSV %s | bypass %s | Pololu FLT %s\n", pos_name(prv_pos()),
            pos_name(ssv_pos()), byp_state_name(),
            gpio_get(PIN_BYP_FLT) ? "ok" : "FAULT");
     for (int i = 0; i < NUM_PARAMS; i++)
@@ -651,7 +667,13 @@ static void handle_line(char *line) {
             long v = strtol(a2, &end, 10);
             if (*end || v < params[i].min || v > params[i].max)
                 printf("%s must be an integer %ld..%ld\n", a1, (long)params[i].min, (long)params[i].max);
-            else { params[i].value = (int32_t)v; printf("%s = %ld\n", a1, v); }
+            else {
+                params[i].value = (int32_t)v;
+                printf("%s = %ld\n", a1, v);
+                if (i == P_PRV_DUTY)
+                    for (int k = COIL_PRV_A; k <= COIL_PRV_B; k++)
+                        if (coils[k].on) pwm_pct(coils[k].pwm_pin, coil_duty((coil_id_t)k, 100));
+            }
         }
     }
     else printf("Unknown or incomplete command. Type help\n");

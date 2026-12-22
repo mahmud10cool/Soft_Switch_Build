@@ -176,3 +176,10 @@
 
 #define FAST_OFF_MAX_MS     20   // safety cap for the reverse pulse
 #define WATCHDOG_MS       2000
+
+// Vickers KFDG4V-3 on the PRV outputs: coil current limit
+#define COIL_SUPPLY_V      12.0f   // coil supply volts: CHANGE if not 12 V
+#define PRV_COIL_OHM        1.87f
+#define PRV_COIL_MAX_A      2.7f
+#define PRV_DUTY_LIMIT  ((int)(100.0f * PRV_COIL_MAX_A * PRV_COIL_OHM / COIL_SUPPLY_V))
+#define DEF_PRV_DUTY_PCT   ((PRV_DUTY_LIMIT) < 40 ? (PRV_DUTY_LIMIT) : 40)
