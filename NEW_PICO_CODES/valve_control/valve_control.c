@@ -1,5 +1,41 @@
+// main.c - Pico 2 valve controller for the hydraulic soft-switch testbed.
+//
+// Valves
+//   PRV    Parker D1FSE01 4/3 closed centre (rail selector), 2 coils, MDD10A #1
+//   SSV    Vickers DG4V-3-8C 4/3 tandem centre (soft-switch valve), 2 coils, MDD10A #2
+//   BYPASS Rexroth 4WE6D 4/2 spring return, 1 coil, Pololu Dual G2 24v14 (M1)
+//
+// Bypass: Vickers DG4V-3-6C float-centre 4/3 valve on the Pololu (since
+//   2026-12-22). A = rail-side node N1, P = chamber N2, B and T plugged.
+//   "Open" coil on = P-A = bypass OPEN. Centre = P blocked = CLOSED.
+//   "Close" coil on = P-B (plugged) = also CLOSED (only used if byp_hold_closed).
+//   byp_swap picks which Pololu channel is the open coil (0: M1, 1: M2).
+//   The two channels are never on together.
+// Rule: the bypass path is only open while the SSV is centred.
+//
+// Soft switch to rail X ("switch a" / "switch b" or the TRIGGER button),
+// starting from SSV centred + bypass open (direct connection):
+//   t = 0                          bypass closed
+//   t = byp_lead                   SSV coil for X on (pressure difference on the motor)
+//   t = ... + ssv_to_prv           old PRV coil off, new PRV coil on (after prv_dead)
+//   t = PRV on + motor             SSV off (centre)
+//   t = ... + byp_gap              bypass open
+//
+// Cycle ("cycle a 10"): PRV to the start rail (SSV centred, bypass on), then
+//   10 alternating soft switches, the next one starting `dwell` after the
+//   bypass reopens, then PRV to centre (all coils off: SSV centred, bypass open).
+//
+// Pressure: rail (GP26/ADC0) and chamber (GP27/ADC1) are sampled at `p_hz`
+//   by a timer interrupt from the SYNC rising edge until `p_post` ms after the
+//   sequence ends, then printed as CSV between CSV_BEGIN and CSV_END lines.
+//   "p" prints both pressures now, "watch" streams them at 5 Hz.
+//
+// All commands come in over USB serial (115200, any terminal). Type "help".
+// Every coil change during a sequence is time-stamped in microseconds relative
+// to the rising edge of the SYNC output, and printed when the sequence ends.
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,10 +49,76 @@
 
 #include "config.h"
 
+// Pressure-triggered SSV centring (keeps the shaft turning one way).
+#ifndef DEF_SSV_AUTO
+#define DEF_SSV_AUTO        1    // 1: centre SSV when chamber reaches rail; 'motor' = backstop
+#endif
+#ifndef DEF_EQ_LEAD_MS
+#define DEF_EQ_LEAD_MS     15    // centre this much early (SSV spool delay), by slope
+#endif
+#ifndef DEF_EQ_BAND_PSI
+#define DEF_EQ_BAND_PSI    20    // treat |rail - chamber| below this as equal
+#endif
+#ifndef DEF_EQ_ARM_PSI
+#define DEF_EQ_ARM_PSI    100    // trigger only after |rail - chamber| has exceeded this
+#endif
+#ifndef DEF_EQ_MIN_MS
+#define DEF_EQ_MIN_MS       5    // start watching this long after SSV and PRV have both switched
+#endif
+
+// Pololu M2 (second bypass coil). Defaults so an older config.h still builds.
+#ifndef PIN_BYP2_FLT
+#define PIN_BYP2_FLT    19   // [25] <- M2FLT  (open drain, low = fault)
+#endif
+#ifndef PIN_BYP2_SLP
+#define PIN_BYP2_SLP    20   // [26] -> M2SLP
+#endif
+#ifndef PIN_BYP2_DIR
+#define PIN_BYP2_DIR    21   // [27] -> M2DIR
+#endif
+#ifndef PIN_BYP2_PWM
+#define PIN_BYP2_PWM    22   // [29] -> M2PWM  (4.7k to GND)
+#endif
+#ifndef BYP2_DIR_INVERT
+#define BYP2_DIR_INVERT  0
+#endif
+#ifndef DEF_BYP_SWAP
+#define DEF_BYP_SWAP     0   // 0: M1 opens the bypass, 1: M2 opens it
+#endif
+#ifndef DEF_BYP_HOLD_CLOSED
+#define DEF_BYP_HOLD_CLOSED 1   // 1: energise the other coil (M2) while the bypass is closed
+#endif
+
+// PRV coil limits (defaults here so the build works with an older config.h).
+#ifndef COIL_SUPPLY_V
+#define COIL_SUPPLY_V      12.0f   // coil supply volts: CHANGE if not 12 V
+#endif
+#ifndef PRV_COIL_OHM
+#define PRV_COIL_OHM        1.87f
+#endif
+#ifndef PRV_COIL_MAX_A
+#define PRV_COIL_MAX_A      2.7f
+#endif
+#ifndef PRV_DUTY_LIMIT
+#define PRV_DUTY_LIMIT  ((int)(100.0f * PRV_COIL_MAX_A * PRV_COIL_OHM / COIL_SUPPLY_V))
+#endif
+#ifndef DEF_PRV_DUTY_PCT
+#define DEF_PRV_DUTY_PCT   ((PRV_DUTY_LIMIT) < 40 ? (PRV_DUTY_LIMIT) : 40)
+#endif
+#ifndef DEF_PRV_BOOST_MS
+#define DEF_PRV_BOOST_MS   100     // PRV switch-on boost at 100 % duty
+#endif
+#ifndef PRV_BOOST_MAX_MS
+#define PRV_BOOST_MAX_MS   300     // hard cap on the boost length
+#endif
+#ifndef PRV_BOOST_MIN_GAP_MS
+#define PRV_BOOST_MIN_GAP_MS 1000  // no second boost on the same coil within this time
+#endif
+
 // ---------------------------------------------------------------------------
 // Coils
 // ---------------------------------------------------------------------------
-typedef enum { COIL_PRV_A, COIL_PRV_B, COIL_SSV_A, COIL_SSV_B, COIL_BYP, NUM_COILS } coil_id_t;
+typedef enum { COIL_PRV_A, COIL_PRV_B, COIL_SSV_A, COIL_SSV_B, COIL_BYP, COIL_BYP2, NUM_COILS } coil_id_t;
 
 typedef struct {
     const char *name;
@@ -27,6 +129,7 @@ typedef struct {
     bool fast_off;          // reverse pulse in progress
     uint64_t t_on_us;
     uint64_t t_fast_off_end_us;
+    uint64_t t_boost_us;    // PRV: when the last boost started (0 = never)
 } coil_t;
 
 static coil_t coils[NUM_COILS] = {
@@ -34,7 +137,8 @@ static coil_t coils[NUM_COILS] = {
     [COIL_PRV_B] = {"PRV_b", PIN_PRV_B_PWM, PIN_PRV_B_DIR},
     [COIL_SSV_A] = {"SSV_a", PIN_SSV_A_PWM, PIN_SSV_A_DIR},
     [COIL_SSV_B] = {"SSV_b", PIN_SSV_B_PWM, PIN_SSV_B_DIR},
-    [COIL_BYP]   = {"BYP",   PIN_BYP_PWM,   PIN_BYP_DIR},
+    [COIL_BYP]   = {"BYP_M1", PIN_BYP_PWM,  PIN_BYP_DIR},
+    [COIL_BYP2]  = {"BYP_M2", PIN_BYP2_PWM, PIN_BYP2_DIR},
 };
 
 // ---------------------------------------------------------------------------
@@ -49,14 +153,20 @@ typedef struct {
     const char *help;
 } param_t;
 
-enum { P_BYP_LEAD, P_SSV_TO_PRV, P_PRV_DEAD, P_MOTOR, P_BYP_GAP, P_PULLIN, P_HOLD, P_FAST_OFF,
-       P_EVENT_US, P_SSV_SWAP, P_DWELL, P_CYCLES, P_P_HZ, P_P_POST, P_P_LOG, P_PRV_DUTY, NUM_PARAMS };
+enum { P_BYP_LEAD, P_SSV_TO_PRV, P_PRV_DEAD, P_MOTOR, P_SSV_AUTO, P_EQ_LEAD, P_EQ_BAND, P_EQ_ARM,
+       P_EQ_MIN, P_BYP_GAP, P_PULLIN, P_HOLD, P_FAST_OFF,
+       P_EVENT_US, P_SSV_SWAP, P_DWELL, P_CYCLES, P_P_HZ, P_P_POST, P_P_LOG, P_PRV_DUTY, P_PRV_BOOST, P_BYP_SWAP, P_BYP_HOLD_CLOSED, NUM_PARAMS };
 
 static param_t params[NUM_PARAMS] = {
     [P_BYP_LEAD]   = {"byp_lead",   DEF_BYP_LEAD_MS, 0, 5000, "ms, bypass closed -> SSV shift"},
-    [P_SSV_TO_PRV] = {"ssv_to_prv", DEF_SSV_TO_PRV_MS, 0, 60000, "ms, SSV shift -> PRV switch"},
+    [P_SSV_TO_PRV] = {"ssv_to_prv", DEF_SSV_TO_PRV_MS, -5000, 60000, "ms, SSV shift -> PRV switch (negative: PRV first)"},
     [P_PRV_DEAD]   = {"prv_dead",   DEF_PRV_DEAD_MS, 0, 5000, "ms, old PRV coil off -> new PRV coil on"},
-    [P_MOTOR]      = {"motor",      DEF_MOTOR_MS, 0, 600000, "ms, PRV switch -> SSV centre (motor phase)"},
+    [P_MOTOR]      = {"motor",      DEF_MOTOR_MS, 0, 600000, "ms, SSV+PRV switched -> SSV centre (max if ssv_auto)"},
+    [P_SSV_AUTO]   = {"ssv_auto",   DEF_SSV_AUTO, 0, 1, "1: centre SSV when chamber = rail (motor = backstop)"},
+    [P_EQ_LEAD]    = {"eq_lead",    DEF_EQ_LEAD_MS, 0, 200, "ms, ssv_auto: centre early by this (pressure slope)"},
+    [P_EQ_BAND]    = {"eq_band",    DEF_EQ_BAND_PSI, 0, 2000, "psi, ssv_auto: |rail-chamber| counted as equal"},
+    [P_EQ_ARM]     = {"eq_arm",     DEF_EQ_ARM_PSI, 0, 5000, "psi, ssv_auto: difference needed before it can trigger"},
+    [P_EQ_MIN]     = {"eq_min",     DEF_EQ_MIN_MS, 0, 1000, "ms, ssv_auto: wait after switching before watching"},
     [P_BYP_GAP]    = {"byp_gap",    DEF_BYP_GAP_MS, 0, 5000, "ms, SSV centre -> bypass open"},
     [P_PULLIN]     = {"pullin",     DEF_PULLIN_MS, 0, 10000, "ms at full duty before hold"},
     [P_HOLD]       = {"hold",       DEF_HOLD_PCT, 30, 100, "% hold duty (100 = full)"},
@@ -68,7 +178,10 @@ static param_t params[NUM_PARAMS] = {
     [P_P_HZ]       = {"p_hz",       DEF_P_HZ, 10, 5000, "Hz, pressure logging rate during sequences"},
     [P_P_POST]     = {"p_post",     DEF_P_POST_MS, 0, 10000, "ms, keep logging after a sequence ends"},
     [P_P_LOG]      = {"p_log",      1, 0, 1, "1: log pressure during sequences and print CSV"},
-    [P_PRV_DUTY]   = {"prv_duty",   DEF_PRV_DUTY_PCT, 5, PRV_DUTY_LIMIT, "% PRV coil duty, always (no pull-in); max set by supply V"},
+    [P_PRV_DUTY]   = {"prv_duty",   DEF_PRV_DUTY_PCT, 5, PRV_DUTY_LIMIT, "% PRV coil hold duty; max set by supply V"},
+    [P_BYP_SWAP]   = {"byp_swap",   DEF_BYP_SWAP, 0, 1, "0: Pololu M1 opens the bypass, 1: M2 opens it"},
+    [P_BYP_HOLD_CLOSED] = {"byp_hold_closed", DEF_BYP_HOLD_CLOSED, 0, 1, "1: energise the other coil while bypass closed"},
+    [P_PRV_BOOST]  = {"prv_boost",  DEF_PRV_BOOST_MS, 0, PRV_BOOST_MAX_MS, "ms PRV switch-on boost at 100 % (0 = none)"},
 };
 #define PRM(i) (params[i].value)
 
@@ -107,14 +220,16 @@ static void out_init(uint pin, bool level) {
 static bool dir_on_level(coil_id_t id) {
     bool inv = (id == COIL_PRV_B && PRV_B_DIR_INVERT) ||
                (id == COIL_BYP   && BYP_DIR_INVERT)   ||
+               (id == COIL_BYP2  && BYP2_DIR_INVERT)  ||
                (id == COIL_SSV_A && SSV_A_DIR_INVERT) ||
                (id == COIL_SSV_B && SSV_B_DIR_INVERT);
     return inv ? !DIR_FWD_LEVEL : DIR_FWD_LEVEL;
 }
 
 // PRV is a Vickers KFDG4V-3 proportional valve used on/off: its coils (1.87 ohm,
-// 2.7 A max) must never see the full supply. Every PRV drive (switch-on, hold,
-// fast-off pulse) is clamped to prv_duty, which is itself clamped to PRV_DUTY_LIMIT.
+// 2.7 A max) must not see the full supply for long. At switch-on it gets
+// prv_boost ms at 100 % (at most once per PRV_BOOST_MIN_GAP_MS per coil), then
+// prv_duty, which is clamped to PRV_DUTY_LIMIT. The fast-off pulse is clamped too.
 static bool is_prv(coil_id_t id) { return id == COIL_PRV_A || id == COIL_PRV_B; }
 
 static uint coil_duty(coil_id_t id, uint pct) {
@@ -127,10 +242,18 @@ static void coil_set(coil_id_t id, bool on, uint64_t now) {
     if (on) {
         c->fast_off = false;
         gpio_put(c->dir_pin, dir_on_level(id));
-        pwm_pct(c->pwm_pin, coil_duty(id, 100));
         c->on = true;
         c->holding = false;
         c->t_on_us = now;
+        if (is_prv(id)) {
+            bool boost = PRM(P_PRV_BOOST) > 0 &&
+                         (c->t_boost_us == 0 || now - c->t_boost_us >= PRV_BOOST_MIN_GAP_MS * 1000ull);
+            if (boost) c->t_boost_us = now;
+            pwm_pct(c->pwm_pin, boost ? 100 : coil_duty(id, 100));
+            c->holding = !boost;
+        } else {
+            pwm_pct(c->pwm_pin, 100);
+        }
     } else {
         bool was_on = c->on;
         c->on = false;
@@ -163,7 +286,13 @@ static void coils_service(uint64_t now) {
             gpio_put(c->dir_pin, DIR_FWD_LEVEL);
             c->fast_off = false;
         }
-        if (is_prv((coil_id_t)i)) continue;   // PRV runs at prv_duty throughout
+        if (is_prv((coil_id_t)i)) {           // end of the PRV boost -> prv_duty
+            if (c->on && !c->holding && now - c->t_on_us >= (uint64_t)PRM(P_PRV_BOOST) * 1000u) {
+                pwm_pct(c->pwm_pin, coil_duty((coil_id_t)i, 100));
+                c->holding = true;
+            }
+            continue;
+        }
         if (c->on && !c->holding && PRM(P_HOLD) < 100 &&
             now - c->t_on_us >= (uint64_t)PRM(P_PULLIN) * 1000u) {
             pwm_pct(c->pwm_pin, (uint)PRM(P_HOLD));
@@ -185,10 +314,14 @@ static pos_t ssv_pos(void) {
     return coils[COIL_SSV_A].on ? POS_A : coils[COIL_SSV_B].on ? POS_B : POS_OFF;
 }
 
-static bool byp_open_now(void) { return coils[COIL_BYP].on == (bool)BYP_ENERGISED_IS_OPEN; }
+static coil_id_t byp_open_coil(void)  { return PRM(P_BYP_SWAP) ? COIL_BYP2 : COIL_BYP; }
+static coil_id_t byp_close_coil(void) { return PRM(P_BYP_SWAP) ? COIL_BYP : COIL_BYP2; }
+static bool byp_open_now(void) { return coils[byp_open_coil()].on; }
 static const char *byp_state_name(void) {
-    return byp_open_now() ? (coils[COIL_BYP].on ? "OPEN (energised)" : "OPEN (de-energised)")
-                          : (coils[COIL_BYP].on ? "CLOSED (energised)" : "CLOSED (de-energised)");
+    static char buf[48];
+    snprintf(buf, sizeof buf, "%s (M1 %s, M2 %s)", byp_open_now() ? "OPEN" : "CLOSED",
+             coils[COIL_BYP].on ? "on" : "off", coils[COIL_BYP2].on ? "on" : "off");
+    return buf;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,14 +415,17 @@ static void print_pressure(void) {
 // ---------------------------------------------------------------------------
 // Sequencer
 // ---------------------------------------------------------------------------
-#define MAX_STEPS (8 * MAX_CYCLE_N + 16)
+#define MAX_STEPS (12 * MAX_CYCLE_N + 16)
+#define STEP_END   (-1)   // end marker
+#define STEP_EQ    (-2)   // ssv_auto: wait until chamber = rail (aux_us = backstop time)
 #define MAX_LOG   MAX_STEPS
 
 typedef struct {
     int64_t t_us;       // offset from sequence start
-    int8_t coil;        // coil_id_t, or -1 for "end marker"
+    int8_t coil;        // coil_id_t, STEP_END or STEP_EQ
     bool on;
     uint8_t tag;        // switch number within a cycle (0 = setup / single)
+    int64_t aux_us;     // STEP_EQ: backstop time
 } step_t;
 
 typedef struct {
@@ -307,6 +443,8 @@ static struct {
     uint64_t t0;
     log_t log[MAX_LOG];
     int nlog;
+    uint64_t shift;     // time saved by early ssv_auto triggers (later steps move up)
+    bool waiting;
 } seq;
 
 static uint64_t event_clear_at;
@@ -322,7 +460,7 @@ static uint8_t seq_tag;
 
 static void seq_add(int64_t t_ms, int coil, bool on) {
     if (seq.n >= MAX_STEPS) return;
-    seq.steps[seq.n++] = (step_t){t_ms * 1000, (int8_t)coil, on, seq_tag};
+    seq.steps[seq.n++] = (step_t){t_ms * 1000, (int8_t)coil, on, seq_tag, 0};
 }
 
 static int cmp_step(const void *a, const void *b) {
@@ -348,7 +486,10 @@ static void seq_start(void) {
     int64_t tmin = 0;
     for (int i = 0; i < seq.n; i++)
         if (seq.steps[i].t_us < tmin) tmin = seq.steps[i].t_us;
-    for (int i = 0; i < seq.n; i++) seq.steps[i].t_us -= tmin;
+    for (int i = 0; i < seq.n; i++) {
+        seq.steps[i].t_us -= tmin;
+        seq.steps[i].aux_us -= (seq.steps[i].coil == STEP_EQ) ? tmin : 0;
+    }
     qsort(seq.steps, seq.n, sizeof(step_t), cmp_step);
     seq.idx = 0;
     seq.nlog = 0;
@@ -362,29 +503,95 @@ static void seq_start(void) {
 static void seq_print_log(bool aborted) {
     printf("\n[%s] %s. Times are from SYNC rising edge:\n", seq.name, aborted ? "ABORTED" : "done");
     for (int i = 0; i < seq.nlog; i++) {
-        if (seq.log[i].coil < 0) continue;
+        if (seq.log[i].coil == STEP_END) continue;
         if (seq.log[i].tag)
             printf("  #%-2u ", seq.log[i].tag);
         else
             printf("      ");
-        printf("t = %10lld us  %-6s %s\n", (long long)seq.log[i].t_us,
-               coils[seq.log[i].coil].name, seq.log[i].on ? "ON" : "off");
+        if (seq.log[i].coil == STEP_EQ)
+            printf("t = %10lld us  EQ     %s\n", (long long)seq.log[i].t_us,
+                   seq.log[i].on ? "trigger (chamber = rail)" : "backstop (motor time)");
+        else
+            printf("t = %10lld us  %-6s %s\n", (long long)seq.log[i].t_us,
+                   coils[seq.log[i].coil].name, seq.log[i].on ? "ON" : "off");
     }
     printf("State: PRV %s, SSV %s, bypass %s\n> ", pos_name(prv_pos()), pos_name(ssv_pos()),
            byp_state_name());
 }
 
+// ssv_auto detector: dP = rail - chamber. Arms once |dP| > eq_arm, then fires when
+// dP predicted eq_lead ms ahead (from its slope) is inside eq_band or has changed sign.
+#define EQ_HIST 8
+static struct {
+    bool armed; int sign; uint32_t last_n;
+    float dp[EQ_HIST]; uint64_t t[EQ_HIST]; int k, cnt;
+} eq;
+
+static void eq_reset(void) { memset(&eq, 0, sizeof eq); eq.last_n = UINT32_MAX; }
+
+static bool eq_check(uint64_t now) {
+    float vr, vc;
+    uint32_t n = plog_n;
+    if (plog_running) {                       // use the logger's newest sample
+        if (n == 0 || n == eq.last_n) return false;
+        eq.last_n = n;
+        vr = sum_to_v(plog_buf[n - 1].rail, P_OVERSAMPLE);
+        vc = sum_to_v(plog_buf[n - 1].chamber, P_OVERSAMPLE);
+        now = plog_t0 + plog_buf[n - 1].t_us;
+    } else {
+        vr = sum_to_v(adc_sum(ADC_CH_RAIL, 8), 8);
+        vc = sum_to_v(adc_sum(ADC_CH_CHAMBER, 8), 8);
+    }
+    float dp = rail_psi(vr) - chamber_psi(vc);
+    eq.dp[eq.k] = dp; eq.t[eq.k] = now; eq.k = (eq.k + 1) % EQ_HIST;
+    if (eq.cnt < EQ_HIST) eq.cnt++;
+    if (!eq.armed) {
+        if (fabsf(dp) > (float)PRM(P_EQ_ARM)) { eq.armed = true; eq.sign = dp > 0 ? 1 : -1; }
+        return false;
+    }
+    float pred = dp;
+    if (eq.cnt == EQ_HIST) {                  // slope over the history window
+        int old = eq.k;                       // oldest entry
+        float dt = (float)(now - eq.t[old]) * 1e-6f;
+        if (dt > 0) pred = dp + (dp - eq.dp[old]) / dt * (float)PRM(P_EQ_LEAD) * 1e-3f;
+    }
+    return fabsf(pred) < (float)PRM(P_EQ_BAND) || pred * (float)eq.sign < 0;
+}
+
+static void seq_log(uint64_t t, const step_t *s, bool on) {
+    if (seq.nlog < MAX_LOG)
+        seq.log[seq.nlog++] = (log_t){(int64_t)(t - seq.t0), s->coil, on, s->tag};
+}
+
 static void seq_service(uint64_t now) {
     if (!seq.active) return;
-    while (seq.idx < seq.n && now >= seq.t0 + (uint64_t)seq.steps[seq.idx].t_us) {
-        step_t *s = &seq.steps[seq.idx++];
+    while (seq.idx < seq.n) {
+        step_t *s = &seq.steps[seq.idx];
+        if (now < seq.t0 + (uint64_t)s->t_us - seq.shift) break;
         uint64_t t = time_us_64();
+        if (s->coil == STEP_EQ) {
+            if (!seq.waiting) { seq.waiting = true; eq_reset(); }
+            uint64_t back = seq.t0 + (uint64_t)s->aux_us - seq.shift;
+            if (t >= back) {                         // backstop reached
+                seq.waiting = false; seq.idx++;
+                seq_log(t, s, false);
+                continue;
+            }
+            if (eq_check(t)) {                       // equal: pull later steps forward
+                seq.shift += back - t;
+                seq.waiting = false; seq.idx++;
+                seq_log(t, s, true);
+                event_pulse(t);
+                continue;
+            }
+            break;
+        }
+        seq.idx++;
         if (s->coil >= 0) {
             coil_set((coil_id_t)s->coil, s->on, t);
             event_pulse(t);
         }
-        if (seq.nlog < MAX_LOG)
-            seq.log[seq.nlog++] = (log_t){(int64_t)(t - seq.t0), s->coil, s->on, s->tag};
+        seq_log(t, s, s->on);
     }
     if (seq.idx >= seq.n) {
         seq.active = false;
@@ -424,13 +631,31 @@ static bool busy(void) {
 }
 
 // Planned valve state while steps are queued.
-typedef struct { pos_t prv, ssv; bool byp_open; } plan_t;
+typedef struct { pos_t prv, ssv; bool byp_open, byp_close_on; } plan_t;
 
-static plan_t plan_now(void) { return (plan_t){prv_pos(), ssv_pos(), byp_open_now()}; }
+static plan_t plan_now(void) {
+    return (plan_t){prv_pos(), ssv_pos(), byp_open_now(), coils[byp_close_coil()].on};
+}
 
-// Queue the bypass to open or close (maps to the coil via BYP_ENERGISED_IS_OPEN).
-static void seq_byp(int64_t t, bool open) {
-    seq_add(t, COIL_BYP, open == (bool)BYP_ENERGISED_IS_OPEN);
+// Queue the bypass to open or close. At equal times "off" runs before "on",
+// so the two Pololu channels are never on together.
+static void seq_byp(plan_t *p, int64_t t, bool open) {
+    coil_id_t co = byp_open_coil(), cc = byp_close_coil();
+    if (open) {
+        if (p->byp_close_on) seq_add(t, cc, false);
+        if (!p->byp_open) seq_add(t, co, true);
+        p->byp_open = true;
+        p->byp_close_on = false;
+    } else {
+        if (p->byp_open) seq_add(t, co, false);
+        if (PRM(P_BYP_HOLD_CLOSED) && !p->byp_close_on) { seq_add(t, cc, true); p->byp_close_on = true; }
+        p->byp_open = false;
+    }
+}
+
+// True if closing the bypass would change anything (open, or hold coil not yet on).
+static bool byp_needs_close(const plan_t *p) {
+    return p->byp_open || (PRM(P_BYP_HOLD_CLOSED) && !p->byp_close_on);
 }
 
 static pos_t ssv_for_rail(pos_t rail) {
@@ -444,7 +669,7 @@ static int64_t queue_direct(plan_t *p, int64_t t, pos_t rail) {
         p->ssv = POS_OFF;
         t += PRM(P_BYP_GAP);
     }
-    if (!p->byp_open) { seq_byp(t, true); p->byp_open = true; }
+    if (!p->byp_open || p->byp_close_on) seq_byp(p, t, true);
     if (p->prv != rail) {
         queue_two_coil(COIL_PRV_A, COIL_PRV_B, p->prv, rail, t, PRM(P_PRV_DEAD));
         if (p->prv != POS_OFF) t += PRM(P_PRV_DEAD);
@@ -456,26 +681,30 @@ static int64_t queue_direct(plan_t *p, int64_t t, pos_t rail) {
 // Soft switch to `rail`: bypass closed, SSV shift, PRV, SSV centre, bypass open.
 // Returns the time of the last step (bypass open).
 static int64_t queue_soft(plan_t *p, int64_t t, pos_t rail) {
-    if (p->byp_open) { seq_byp(t, false); p->byp_open = false; t += PRM(P_BYP_LEAD); }
+    if (byp_needs_close(p)) { seq_byp(p, t, false); t += PRM(P_BYP_LEAD); }
     pos_t st = ssv_for_rail(rail);
-    queue_two_coil(COIL_SSV_A, COIL_SSV_B, p->ssv, st, t, 0);
+    int64_t off = PRM(P_SSV_TO_PRV);                 // negative: PRV before SSV
+    int64_t t_ssv = off >= 0 ? t : t - off;
+    int64_t t_prv = off >= 0 ? t + off : t;
+    queue_two_coil(COIL_SSV_A, COIL_SSV_B, p->ssv, st, t_ssv, 0);
     p->ssv = st;
-    t += PRM(P_SSV_TO_PRV);
-    queue_two_coil(COIL_PRV_A, COIL_PRV_B, p->prv, rail, t, PRM(P_PRV_DEAD));
-    if (p->prv != POS_OFF) t += PRM(P_PRV_DEAD);
+    queue_two_coil(COIL_PRV_A, COIL_PRV_B, p->prv, rail, t_prv, PRM(P_PRV_DEAD));
+    if (p->prv != POS_OFF) t_prv += PRM(P_PRV_DEAD);
     p->prv = rail;
-    t += PRM(P_MOTOR);
+    t = t_ssv > t_prv ? t_ssv : t_prv;               // both switched
+    int64_t t_back = t + PRM(P_MOTOR);
+    if (PRM(P_SSV_AUTO) && PRM(P_MOTOR) > PRM(P_EQ_MIN)) {
+        seq_add(t + PRM(P_EQ_MIN), STEP_EQ, false);
+        seq.steps[seq.n - 1].aux_us = t_back * 1000;
+    }
+    t = t_back;
     queue_two_coil(COIL_SSV_A, COIL_SSV_B, st, POS_OFF, t, 0);
     p->ssv = POS_OFF;
     t += PRM(P_BYP_GAP);
-    seq_byp(t, true);
-    p->byp_open = true;
+    seq_byp(p, t, true);
     return t;
 }
 
-static bool coils_planned_byp_on(const plan_t *p) {
-    return p->byp_open == (bool)BYP_ENERGISED_IS_OPEN;
-}
 
 static void do_soft_switch(pos_t rail) {
     if (busy()) return;
@@ -496,7 +725,7 @@ static void do_cycle(pos_t start, int n) {
     int64_t dwell = PRM(P_DWELL);
     plan_t p = plan_now();
     int64_t t = 0;
-    if (p.prv != start || p.ssv != POS_OFF || !p.byp_open)
+    if (p.prv != start || p.ssv != POS_OFF || !p.byp_open || p.byp_close_on)
         t = queue_direct(&p, 0, start) + dwell;
     pos_t rail = start;
     for (int k = 1; k <= n; k++) {
@@ -507,7 +736,8 @@ static void do_cycle(pos_t start, int n) {
     seq_tag = 0;
     queue_two_coil(COIL_PRV_A, COIL_PRV_B, p.prv, POS_OFF, t, 0);
     queue_two_coil(COIL_SSV_A, COIL_SSV_B, p.ssv, POS_OFF, t, 0);
-    if (coils_planned_byp_on(&p)) seq_add(t, COIL_BYP, false);   // all coils off
+    if (p.byp_open) seq_add(t, byp_open_coil(), false);            // all coils off
+    if (p.byp_close_on) seq_add(t, byp_close_coil(), false);
     seq_add(t, -1, false);
     printf("Cycle: start rail %s, %d switches, dwell %ld ms, about %.1f s total\n",
            pos_name(start), n, (long)dwell, (double)t / 1000.0);
@@ -532,8 +762,9 @@ static void do_single_valve(const char *name, coil_id_t ca, coil_id_t cb, pos_t 
     pos_t cur = coils[ca].on ? POS_A : coils[cb].on ? POS_B : POS_OFF;
     seq_begin(name);
     int64_t t = 0;
-    if (ca == COIL_SSV_A && target != POS_OFF && byp_open_now()) {
-        seq_byp(0, false);                    // interlock: close bypass before SSV shifts
+    plan_t p = plan_now();
+    if (ca == COIL_SSV_A && target != POS_OFF && byp_needs_close(&p)) {
+        seq_byp(&p, 0, false);                // interlock: close bypass before SSV shifts
         t = PRM(P_BYP_LEAD);
     }
     queue_two_coil(ca, cb, cur, target, t, cb == COIL_PRV_B ? PRM(P_PRV_DEAD) : 0);
@@ -550,8 +781,22 @@ static void do_bypass(bool open) {
         queue_two_coil(COIL_SSV_A, COIL_SSV_B, ssv, POS_OFF, 0, 0);
         t = PRM(P_BYP_GAP);
     }
-    seq_byp(t, open);
+    plan_t p = plan_now();
+    seq_byp(&p, t, open);
     seq_add(t, -1, false);
+    seq_start();
+}
+
+// Test: drive one Pololu channel by hand (the other is switched off first).
+static void do_pololu_raw(int ch) {   // 0 = both off, 1 = M1, 2 = M2
+    if (busy()) return;
+    if (ch && ssv_pos() != POS_OFF) { printf("Centre the SSV first (ssv off)\n"); return; }
+    seq_begin(ch == 1 ? "pololu m1" : ch == 2 ? "pololu m2" : "pololu off");
+    if (ch != 1 && coils[COIL_BYP].on) seq_add(0, COIL_BYP, false);
+    if (ch != 2 && coils[COIL_BYP2].on) seq_add(0, COIL_BYP2, false);
+    if (ch == 1) seq_add(0, COIL_BYP, true);
+    if (ch == 2) seq_add(0, COIL_BYP2, true);
+    seq_add(0, -1, false);
     seq_start();
 }
 
@@ -571,7 +816,9 @@ static void print_help(void) {
         "  ssv a|b|off   SSV only\n"
         "  bypass open|closed  bypass flow path (open centres the SSV first;\n"
         "                closed = coil energised)\n"
+        "  pololu m1|m2|off  test: energise one bypass coil by hand (SSV must be centred)\n"
         "  stop          all valves off now (also: STOP button)\n"
+        "  (ssv_auto 1: each switch centres the SSV when chamber = rail, 'motor' is the backstop)\n"
         "  status        show valve states and parameters\n"
         "  p             print rail and chamber pressure\n"
         "  watch         toggle a 5 Hz pressure printout\n"
@@ -586,7 +833,7 @@ static void print_status(void) {
            (double)(PRM(P_PRV_DUTY) / 100.0f * COIL_SUPPLY_V / PRV_COIL_OHM));
     printf("PRV rail %s | SSV %s | bypass %s | Pololu FLT %s\n", pos_name(prv_pos()),
            pos_name(ssv_pos()), byp_state_name(),
-           gpio_get(PIN_BYP_FLT) ? "ok" : "FAULT");
+           gpio_get(PIN_BYP_FLT) && gpio_get(PIN_BYP2_FLT) ? "ok" : "FAULT");
     for (int i = 0; i < NUM_PARAMS; i++)
         printf("  %-11s = %-7ld %s\n", params[i].name, (long)params[i].value, params[i].help);
 }
@@ -644,6 +891,9 @@ static void handle_line(char *line) {
     }
     else if (!strcmp(cmd, "rail") && a1 && ok) { do_single_valve("rail", COIL_PRV_A, COIL_PRV_B, pos); return; }
     else if (!strcmp(cmd, "ssv") && a1 && ok) { do_single_valve("ssv", COIL_SSV_A, COIL_SSV_B, pos); return; }
+    else if (!strcmp(cmd, "pololu") && a1 && (!strcmp(a1, "m1") || !strcmp(a1, "m2") || !strcmp(a1, "off"))) {
+        do_pololu_raw(!strcmp(a1, "m1") ? 1 : !strcmp(a1, "m2") ? 2 : 0); return;
+    }
     else if (!strcmp(cmd, "bypass") && a1 && (!strcmp(a1, "open") || !strcmp(a1, "closed") ||
                                               !strcmp(a1, "close"))) {
         do_bypass(!strcmp(a1, "open")); return;
@@ -662,6 +912,8 @@ static void handle_line(char *line) {
         for (i = 0; i < NUM_PARAMS; i++) if (!strcmp(a1, params[i].name)) break;
         if (i == NUM_PARAMS) printf("Unknown parameter '%s' (see status)\n", a1);
         else if (seq.active) printf("Busy: wait for the sequence to finish\n");
+        else if ((i == P_BYP_SWAP || i == P_BYP_HOLD_CLOSED) && (coils[COIL_BYP].on || coils[COIL_BYP2].on))
+            printf("Switch both bypass coils off first (pololu off)\n");
         else {
             char *end;
             long v = strtol(a2, &end, 10);
@@ -672,7 +924,7 @@ static void handle_line(char *line) {
                 printf("%s = %ld\n", a1, v);
                 if (i == P_PRV_DUTY)
                     for (int k = COIL_PRV_A; k <= COIL_PRV_B; k++)
-                        if (coils[k].on) pwm_pct(coils[k].pwm_pin, coil_duty((coil_id_t)k, 100));
+                        if (coils[k].on && coils[k].holding) pwm_pct(coils[k].pwm_pin, coil_duty((coil_id_t)k, 100));
             }
         }
     }
@@ -703,10 +955,12 @@ int main(void) {
         pwm_pin_init(coils[i].pwm_pin);
     }
     out_init(PIN_BYP_SLP, 1);           // keep Pololu awake (PWM low = brake)
+    out_init(PIN_BYP2_SLP, 1);
     out_init(PIN_SYNC, 0);
     out_init(PIN_EVENT, 0);
     out_init(PIN_LED, 0);
     gpio_init(PIN_BYP_FLT);     gpio_pull_up(PIN_BYP_FLT);
+    gpio_init(PIN_BYP2_FLT);    gpio_pull_up(PIN_BYP2_FLT);
     gpio_init(PIN_BTN_TRIGGER); gpio_pull_up(PIN_BTN_TRIGGER);
     gpio_init(PIN_BTN_STOP);    gpio_pull_up(PIN_BTN_STOP);
 
@@ -743,7 +997,7 @@ int main(void) {
         if (event_high && now >= event_clear_at) { gpio_put(PIN_EVENT, 0); event_high = false; }
 
         // Pololu fault -> everything off
-        bool flt = gpio_get(PIN_BYP_FLT);
+        bool flt = gpio_get(PIN_BYP_FLT) && gpio_get(PIN_BYP2_FLT);
         if (!flt && flt_prev) all_off("Pololu FLT asserted");
         flt_prev = flt;
 
