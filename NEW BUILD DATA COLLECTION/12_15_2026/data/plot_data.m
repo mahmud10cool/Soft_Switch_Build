@@ -1,0 +1,118 @@
+%% plot_cycle.m - plot a "cycle" recording from capture_run.m, one legend entry per switch
+% Figure 1: the whole run. Each switch is coloured and its start time is in the legend.
+% Figure 2: the switches laid on top of each other, A->B on the left, B->A on the right.
+% "Start time" of a switch = the moment its SSV coil turns ON, in seconds from SYNC.
+% Only switches that are inside the recorded data are drawn.
+
+%% Settings
+matFile  = '20261223_011347_cycle_a_10.mat';   % asks for a file if this is not found
+preT     = 0.4;            % s shown before the SSV turns on (figure 2)
+postT    = 1.6;            % s shown after it
+savePng  = true;           % save both figures next to the .mat file
+
+%% Load
+folder = fileparts(mfilename('fullpath'));
+f = char(matFile);
+if ~exist(f, 'file'), f = fullfile(folder, 'data', char(matFile)); end
+if ~exist(f, 'file')
+    [n, p] = uigetfile('*.mat', 'Pick a cycle recording');
+    if isequal(n, 0), return, end
+    f = fullfile(p, n);
+end
+S = load(f);
+t  = S.P.t_s(:);
+Y  = [S.P.chamber_psi(:), S.P.speed_rpm(:), S.P.current_a(:)];
+yl = {'Chamber (psi)', 'Speed (rpm)', 'Current (A)'};
+et = S.E.t_s(:);  no = S.E.switch_no(:);  on = logical(S.E.on(:));
+coil = cellstr(S.E.coil);  coil = coil(:);
+
+%% Find the switches
+isSSV = strncmp(coil, 'SSV', 3);  isPRV = strncmp(coil, 'PRV', 3);
+isBYP = strncmp(coil, 'BYP', 3);
+sw = [];                                % [number, bypass closes, SSV on, PRV on, SSV off, 1 if to B]
+for k = 1:max(no)
+    a = et(no == k & isSSV & on);   b = et(no == k & isSSV & ~on);
+    r = find(no == k & isPRV & on); c = et(no == k & isBYP);
+    if isempty(a) || isempty(b) || isempty(r) || isempty(c), continue, end
+    if a(1) >= t(end), continue, end    % happened after the data stops
+    sw(end+1,:) = [k, min(c), a(1), et(r(1)), b(1), strcmp(coil{r(1)}, 'PRV_b')]; %#ok<SAGROW>
+end
+nSw = size(sw, 1);
+if nSw == 0, error('No complete switch found in %s', f); end
+fprintf('%d of %d switches are inside the recorded %.2f s\n', nSw, max(no), t(end));
+
+cols = [ 37 125 224; 244 114  48;   0 184 148; 242 166   0; ...
+        238 127 172;   0 138  23; 106  76 226; 236  70  71] / 255;
+col = @(k) cols(mod(k-1, 8) + 1, :);
+names = cell(nSw, 1);
+for k = 1:nSw
+    if sw(k,6), d = 'A to B'; else, d = 'B to A'; end
+    names{k} = sprintf('#%d  %s, %.2f s', sw(k,1), d, sw(k,3));
+end
+
+%% Figure 1: whole run
+fig1 = figure('Name', 'Whole cycle', 'Color', 'w', 'Position', [60 60 1250 800]);
+ax = [];
+for q = 1:3
+    ax = [ax, subplot('Position', [0.07, 0.70 - (q-1)*0.305, 0.75, 0.25])]; %#ok<AGROW>
+    hold on; grid on
+    plot(t, Y(:,q), 'Color', [0.65 0.65 0.65], 'LineWidth', 0.5);
+    h = [];
+    for k = 1:nSw
+        m = t >= sw(k,2) & t <= sw(k,5);           % bypass closes .. SSV centres
+        h = [h, plot(t(m), Y(m,q), 'Color', col(sw(k,1)), 'LineWidth', 1.2)]; %#ok<AGROW>
+    end
+    ylabel(yl{q}); xlim([0 ceil(t(end))]);
+    if q == 1
+        title('Whole cycle, coloured while each switch is running');
+        lg = legend(h, names); set(lg, 'Position', [0.835 0.70 0.15 0.25]);
+        title(lg, 'Switch, SSV on at');
+    end
+end
+xlabel('Time from SYNC (s)'); linkaxes(ax, 'x');
+
+%% Figure 2: switches overlaid
+fig2 = figure('Name', 'Switches overlaid', 'Color', 'w', 'Position', [90 40 1250 860]);
+dirName = {'Rail A to rail B', 'Rail B to rail A'};
+evName  = {'bypass closes', 'SSV on', 'PRV on', 'SSV off'};
+ax = [];
+for g = 1:2
+    idx = find(sw(:,6) == (g == 1))';
+    if isempty(idx), continue, end
+    for q = 1:3
+        ax = [ax, subplot('Position', [0.07 + (g-1)*0.48, 0.67 - (q-1)*0.295, 0.43, 0.24])]; %#ok<AGROW>
+        hold on; grid on
+        h = [];
+        for j = 1:numel(idx)
+            k = idx(j);  m = t >= sw(k,3) - preT & t <= sw(k,3) + postT;
+            h = [h, plot(t(m) - sw(k,3), Y(m,q), 'Color', col(sw(k,1)), 'LineWidth', 0.9)]; %#ok<AGROW>
+        end
+        xlim([-preT postT]);
+        if q == 1, yr = [0 2300]; elseif q == 2, yr = [-2250 500]; else, yr = [-0.5 0.6]; end
+        yr = [min(yr(1), min(Y(:,q))), max(yr(2), max(Y(:,q)))];  ylim(yr);
+        for e = 1:4                                % valve events, from the first switch shown
+            x = sw(idx(1), 1+e) - sw(idx(1), 3);
+            plot([x x], yr, 'k:', 'LineWidth', 0.8);
+            if q == 1
+                text(x, yr(2), [' ' evName{e}], 'Rotation', 35, 'FontSize', 8, ...
+                     'VerticalAlignment', 'bottom');
+            end
+        end
+        ylabel(yl{q});
+        if q == 1
+            if g == 1, loc = 'southeast'; else, loc = 'northeast'; end
+            lg = legend(h, names(idx), 'Location', loc);
+            text(0.5*(postT - preT), yr(2) + 0.30*diff(yr), dirName{g}, 'FontWeight', 'bold', ...
+                 'HorizontalAlignment', 'center');
+        end
+    end
+    xlabel('Time from SSV on (s)');
+end
+linkaxes(ax, 'x');
+
+%% Save
+if savePng
+    [p, n] = fileparts(f);
+    print(fig1, fullfile(p, [n '_whole_cycle.png']), '-dpng', '-r150');
+    print(fig2, fullfile(p, [n '_overlay.png']), '-dpng', '-r150');
+end

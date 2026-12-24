@@ -51,12 +51,48 @@
 
 #define PIN_LED         25   // on-board LED (Pico 2, non-W)
 
-// Pressure sensors: Trafag 8252, 0-10 000 psi, 0-5 V out, each through a
-// 2 k (top) / 3 k (bottom) divider into the Pico ADC (0-5 V -> 0-3.0 V).
-#define PIN_P_RAIL      26   // [31] ADC0 <- rail pressure
-#define PIN_P_CHAMBER   27   // [32] ADC1 <- chamber pressure
-#define ADC_CH_RAIL      0
-#define ADC_CH_CHAMBER   1
+// Maxon EC 90 flat via ESCON 50/5 (ESCON Studio: speed mode, Enable & Direction,
+// Analog Set Value). TEMPORARY control + DAQ version: GP26-28 are analog inputs.
+#define PIN_ESCON_SPEED  0   // [1]  -> 1 k -> ESCON J6 pin 1 AnIN1+ (10 uF to GND at J6 end)
+#define PIN_ESCON_DIR    1   // [2]  -> ESCON J5 pin 2 DigIN2 (direction, high active)
+#define PIN_ESCON_EN    18   // [24] -> ESCON J5 pin 1 DigIN1 (enable, high active; 10 k to GND)
+//                              GND [3] -> ESCON J5 pin 5 GND and J6 pin 2 AnIN1-
+
+// ---------------------------------------------------------------------------
+// Logged inputs (Pico ADC, 0-3.3 V; NEVER above 3.3 V on these pins)
+// ---------------------------------------------------------------------------
+#define PIN_P_CHAMBER        26   // [31] ADC0 <- Trafag chamber, white wire (direct or via divider)
+#define PIN_ESCON_SPEED_IN   27   // [32] ADC1 <- 10 k <- ESCON J6 pin 6 AnOUT2 (10 nF to GND at Pico)
+#define PIN_ESCON_CURRENT_IN 28   // [34] ADC2 <- 10 k <- ESCON J6 pin 5 AnOUT1 (10 nF to GND at Pico)
+#define ADC_CH_CHAMBER        0
+#define ADC_CH_SPEED          1
+#define ADC_CH_CURRENT        2
+#define ADC_VREF_V         3.24f   // measure the Pico's 3V3 pin and put the real value here
+
+// Chamber psi = V at pin x P_CHAMBER_SCALE + offset ("zero" sets the offset).
+//   Trafag straight to GP26:          2000.0f  (0-5 V = 0-10 000 psi)
+//   through the 10 k / 15 k divider:  3333.3f
+#define P_CHAMBER_SCALE   2000.0f
+#define P_CHAMBER_OFFSET     0.0f
+
+// ESCON Studio analog outputs: 0 V .. 3.3 V = the values below.
+#define ESCON_AOUT_V0         0.0f
+#define ESCON_AOUT_V1         3.3f
+#define ESCON_SPEED_AT_V0  -2500.0f   // AnOUT2 actual speed, rpm
+#define ESCON_SPEED_AT_V1   2500.0f
+#define ESCON_CURRENT_AT_V0  -10.0f   // AnOUT1 actual current, A
+#define ESCON_CURRENT_AT_V1   10.0f
+
+#define D_OVERSAMPLE           8    // ADC reads averaged per logged value (max 16)
+#define DEF_P_HZ            1000    // logging rate
+#define DEF_P_POST_MS        500    // keep logging this long after a sequence ends
+#define D_LOG_MAX_SAMPLES  32000    // 10 bytes each = 320 KB (32 s at 1 kHz)
+#define ESCON_V_AT_FULL     3.300f  // ESCON Studio set value: 3.3 V ...
+#define ESCON_RPM_AT_FULL   2000    // ... = 2000 rpm, 0 V = 0 rpm
+#define ESCON_PIN_HIGH_V    3.300f  // Pico 3V3 pin, measured (PWM high level)
+#define ESCON_FILTER_GAIN   (50.0f / 51.0f)   // 1 k series resistor into the ESCON's 50 k input
+#define MAXON_MAX_RPM       2000    // default for 'set maxon_max'
+#define MAXON_DIR_INVERT    0       // 0: positive rpm = DIR low = CW; 1: swapped
 
 // ---------------------------------------------------------------------------
 // Driver behaviour
@@ -79,45 +115,41 @@
 // duty cap is only right for the supply voltage below: CHANGE IT if the coil
 // supply is not 12 V. Average coil current ~= duty x COIL_SUPPLY_V / R.
 // ---------------------------------------------------------------------------
-#define COIL_SUPPLY_V      12.0f
+// All coil levels below are VOLTS; the code turns them into PWM duty from
+// COIL_SUPPLY_V, so only COIL_SUPPLY_V changes when the supply changes.
+// It must equal the Mastech setting: the Pico cannot measure it (allowed 11..28 V).
+#define COIL_SUPPLY_V      12.0f   // set 18.0f BEFORE raising the supply to 18 V
 #define PRV_COIL_OHM        1.87f
 #define PRV_COIL_MAX_A      2.7f
-#define PRV_DUTY_LIMIT  ((int)(100.0f * PRV_COIL_MAX_A * PRV_COIL_OHM / COIL_SUPPLY_V))  // 42 at 12 V
-#define DEF_PRV_DUTY_PCT   ((PRV_DUTY_LIMIT) < 40 ? (PRV_DUTY_LIMIT) : 40)   // PRV duty from switch-on (no 100 % pull-in)
-#define DEF_PRV_BOOST_MS   100     // PRV switch-on boost at 100 % duty (set prv_boost)
+#define PRV_DUTY_LIMIT  ((int)(100.0f * PRV_COIL_MAX_A * PRV_COIL_OHM / COIL_SUPPLY_V))  // 5.05 V: 42 % at 12 V, 28 % at 18 V
+#define PRV_HOLD_V          4.8f   // PRV continuous average volts (default prv_duty: 40 % at 12 V, 26 % at 18 V)
+#define PRV_BOOST_V        12.0f   // PRV switch-on boost average volts (6.4 A cold): 100 % at 12 V, 66 % at 18 V
+#define DEF_PRV_BOOST_MS   100     // PRV boost length (set prv_boost), max PRV_BOOST_MAX_MS
 #define PRV_BOOST_MAX_MS   300     // hard cap on the boost length
 #define PRV_BOOST_MIN_GAP_MS 1000  // no second boost on the same coil within this time
+
+// SSV + bypass coils (Vickers G7 = 12 V, 30 W, ~4.8 ohm): full supply for 'pullin' ms
+// (capped at SOL_BOOST_MAX_MS when the supply is above SOL_COIL_V), then a hold
+// that averages at most SOL_COIL_V (100 % at 12 V, 66 % at 18 V).
+#define SOL_COIL_V         12.0f
+#define SOL_BOOST_MAX_MS    100
 
 // ---------------------------------------------------------------------------
 // Default timing (milliseconds unless stated)
 // ---------------------------------------------------------------------------
 #define DEF_BYP_LEAD_MS    200   // bypass closed -> SSV shift (>= pullin keeps current < 5 A)
-#define DEF_SSV_TO_PRV_MS  200   // SSV shift -> PRV switch (>= pullin keeps current < 5 A)
+#define DEF_SSV_TO_PRV_MS  200   // SSV shift -> PRV switch (negative = PRV first)
 #define DEF_PRV_DEAD_MS      0   // old PRV coil off -> new PRV coil on
-#define DEF_MOTOR_MS      1000   // PRV switch -> SSV back to centre (motor phase)
+#define DEF_MOTOR_MS      1000   // SSV+PRV switched -> SSV centre (fixed time)
 #define DEF_BYP_GAP_MS       0   // SSV centre -> bypass open
-#define DEF_PULLIN_MS      200   // full duty after switch-on before dropping to hold
-#define DEF_HOLD_PCT       100   // hold duty % for SSV + bypass (100 = full power)
+#define DEF_PULLIN_MS      200   // full supply after switch-on before hold (capped at SOL_BOOST_MAX_MS above 12 V)
+#define DEF_HOLD_PCT       100   // hold duty % for SSV + bypass; capped to SOL_COIL_V average (66 % at 18 V)
 #define DEF_FAST_OFF_MS      0   // reverse-voltage pulse at switch-off (0 = off)
 #define DEF_EVENT_PULSE_US 100   // width of each EVENT pulse
 #define DEF_DWELL_MS      2000   // "cycle": bypass open -> start of the next switch
 #define DEF_CYCLE_N         10   // "cycle": number of switches if not given
 #define DEF_SSV_SWAP         0   // 0: to rail A uses SSV coil a, to rail B uses coil b
                                  // 1: swapped
-
-// ---------------------------------------------------------------------------
-// Pressure measurement
-// ---------------------------------------------------------------------------
-#define ADC_VREF_V          3.30f   // measure the Pico's 3V3 pin and put the real value here
-// psi = (V at Pico pin) * SCALE + OFFSET.  Sensor 2000 psi/V x divider 5/3 = 3333.3.
-#define P_RAIL_SCALE     2000.0f   // no divider: sensor 0-5 V straight in
-#define P_RAIL_OFFSET       0.0f    // psi; "zero" measures this at run time
-#define P_CHAMBER_SCALE  2000.0f
-#define P_CHAMBER_OFFSET    0.0f
-#define P_OVERSAMPLE          8     // ADC reads averaged per logged sample
-#define DEF_P_HZ           1000     // logging rate during sequences
-#define DEF_P_POST_MS       500     // keep logging this long after a sequence ends
-#define P_LOG_MAX_SAMPLES 40000     // 8 bytes each = 320 KB (40 s at 1 kHz)
 
 #define FAST_OFF_MAX_MS     20   // safety cap for the reverse pulse
 #define WATCHDOG_MS       2000

@@ -1,0 +1,67 @@
+COIL SUPPLY SET TO 12.0 V (config.h COIL_SUPPLY_V): the Pico cannot measure it, so it MUST match the supply
+SSV/bypass: full 12.0 V for 200 ms, then hold 100 % (= 12.0 V avg, limit 100 % for 12 V coils)
+PRV boost: 100 % (= 12.0 V avg, 6.4 A cold) for 100 ms
+PRV coils: 1.87 ohm, 2.7 A max, 12.0 V supply -> duty limit 42 % (2.57 A cold at prv_duty)
+PRV rail centre/off | SSV centre/off | bypass CLOSED (M1 off, M2 off) | Pololu FLT ok
+Maxon: DISABLED (coasting) | ESCON 3.300 V = 2000 rpm, filter gain 0.980 -> up to 1960 rpm
+p_hz        = 1000    Hz, logging rate (chamber, speed, current)
+p_post      = 500     ms, keep logging after a sequence ends
+p_log       = 1       1: log during sequences and print CSV
+byp_lead    = 200     ms, bypass closed -> SSV shift
+ssv_to_prv  = 200     ms, SSV shift -> PRV switch (negative: PRV first)
+prv_dead    = 0       ms, old PRV coil off -> new PRV coil on
+motor       = 1000    ms, SSV+PRV switched -> SSV centre (fixed time)
+byp_gap     = 0       ms, SSV centre -> bypass open
+pullin      = 200     ms at full duty before hold (max SOL_BOOST_MAX_MS above 12 V)
+hold        = 100     % hold duty (100 = full)
+fast_off    = 0       ms reverse pulse at switch-off (0 = off)
+event_us    = 100     us, EVENT pulse width
+ssv_swap    = 0       0: rail A->SSV a, rail B->SSV b; 1: swapped
+dwell       = 2000    ms, cycle: bypass open -> next switch
+cycles      = 10      cycle: switches when not given
+prv_duty    = 40      % PRV coil hold duty; max set by supply V
+prv_boost   = 100     ms PRV switch-on boost (PRV_BOOST_V avg; 0 = none)
+byp_swap    = 0       0: Pololu M1 opens the bypass, 1: M2 opens it
+byp_hold_closed = 1       1: energise the other coil while bypass closed
+maxon_max   = 2000    rpm, highest speed the maxon command accepts
+Cycle: start rail A, 10 switches, dwell 2000 ms, about 36.0 s total
+[cycle from A] ABORTED. Times are from SYNC rising edge:
+t =        110 us  PRV_a  ON
+t =        134 us  BYP_M1 ON
+State: PRV centre/off, SSV centre/off, bypass CLOSED (M1 off, M2 off)
+ALL VALVES OFF, MAXON DISABLED (Pololu FLT asserted)
+CSV_BEGIN cycle from A, 1000 Hz, 32 samples
+t_us,chamber_psi,speed_rpm,current_a
+8,45.7,-1600.0,0.164
+1083,46.9,-1481.1,0.198
+2083,42.1,-1433.5,0.206
+3083,40.3,-1424.6,0.208
+4083,41.1,-1400.9,0.194
+5083,43.7,-1380.8,0.206
+6083,42.5,-1386.0,0.179
+7083,38.1,-1373.5,0.189
+8083,40.3,-1365.8,0.154
+9083,38.5,-1394.8,0.183
+10083,40.9,-1387.1,0.176
+11083,41.9,-1388.3,0.195
+12083,42.1,-1386.9,0.205
+13083,48.6,-1410.7,0.219
+14083,43.1,-1408.4,0.214
+15083,48.6,-1407.4,0.199
+16083,51.6,-1420.3,0.218
+17083,47.9,-1409.3,0.177
+18083,43.1,-1390.1,0.204
+19083,54.0,-1400.5,0.192
+20083,37.1,-1387.4,0.200
+21083,44.3,-1382.5,0.160
+22083,50.0,-1390.0,0.184
+23083,40.9,-1379.6,0.206
+24083,46.1,-1371.2,0.154
+25083,41.5,-1395.8,0.196
+26083,43.5,-1389.5,0.170
+27083,38.5,-1387.1,0.175
+28083,192.4,-1371.6,0.184
+29083,884.6,-1348.7,0.208
+30083,1135.1,-1339.1,0.168
+31084,541.7,-1438.8,0.176
+CSV_END
