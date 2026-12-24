@@ -11,7 +11,7 @@
 %% Settings
 stamp     = '';            % '' = newest run that has both files, or e.g. '20261223_234500'
 skipPairs = 1;             % leave out this many up and down switches at the start (0 = none)
-filtMs    = 25;            % current filter window in ms (0 = raw); pressure and speed stay raw
+filtMs    = 1;            % current filter window in ms (0 = raw); pressure and speed stay raw
 tailMax   = 0.6;           % longest time shown after the down switch's SSV off, in s
 savePng   = true;          % save the figure next to the .mat files
 
