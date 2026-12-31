@@ -1,0 +1,69 @@
+MODE 1 SPEED SWEEP - PARAMETERS
+Last updated: 2026-12-31 02:33:39
+
+MEASURED BEFORE THE SWEEP
+  rail A              498  psi
+  rail B             1511  psi
+  torque at rest   -0.084  N m, Maxon off (not subtracted from the data)
+
+TIMING (ms unless noted; the same for every speed)
+  byp_lead            100  bypass closes -> SSV shifts
+  prv_to_byp           30  PRV command -> bypass opens (never before the SSV-off command)
+  prv_dead              0  old PRV coil off -> new PRV coil on
+  byp_gap               0  SSV centres -> bypass may open
+  dwell               500  pause on the new rail
+  motor               400  backstop, only used with the pressure trigger
+  pullin              200  full coil power at switch-on
+  prv_boost           100  PRV switch-on boost
+  fast_off              0  reverse pulse at switch-off
+  event_us            100  us, event pulse length
+  eq_lead              50  pressure trigger only
+  eq_min               50  pressure trigger only
+  eq_band              30  psi, pressure trigger only
+
+RUN SETTINGS
+  soft_mode             1  1 = precompression / decompression
+  switches              6  per speed (odd = to rail B, even = to rail A)
+  logging            1000  Hz
+  maxon settle          3  s at each speed before the run
+  p_max              2000  psi, everything off above this (chamber runs)
+  p_max rail         3000  psi, the same in the rail runs
+  maxLinePsi         3000  psi, no faster speeds above this estimated line peak
+  corrGain              0  share of the SSV time correction (0 = times repeated as they were)
+  minSsvMs             30  ms, shortest SSV-on time allowed
+  rail runs             1  1 = yes, 0 = no
+  SSV times from newest
+  port           COM7
+
+PER SPEED (SSV on = SSV-on to SSV-off command; ssv_to_prv < 0 = PRV command that long before SSV off)
+  rpm set  ssv_to_prv   SSV on up   SSV on dn  rpm chamber  rpm rail   SSV on, every switch (ms)
+      600         -35         NaN         NaN          NaN       NaN   []
+      700         -35         NaN         NaN          NaN       NaN   []
+      800         -35         NaN         NaN          NaN       NaN   []
+      900         -35         NaN         NaN          NaN       NaN   []
+     1000         -35         NaN         NaN          NaN       NaN   []
+     1100         -35         NaN         NaN          NaN       NaN   []
+     1200         -35         NaN         NaN          NaN       NaN   []
+     1300         -35         NaN         NaN          NaN       NaN   []
+     1400         -35         NaN         NaN          NaN       NaN   []
+  NaN = not recorded (yet). rpm chamber / rail = mean measured speed of the whole run.
+
+FILES
+   600 rpm  chamber: 
+            rail:    
+   700 rpm  chamber: 
+            rail:    
+   800 rpm  chamber: 
+            rail:    
+   900 rpm  chamber: 
+            rail:    
+  1000 rpm  chamber: 
+            rail:    
+  1100 rpm  chamber: 
+            rail:    
+  1200 rpm  chamber: 
+            rail:    
+  1300 rpm  chamber: 
+            rail:    
+  1400 rpm  chamber: 
+            rail:    

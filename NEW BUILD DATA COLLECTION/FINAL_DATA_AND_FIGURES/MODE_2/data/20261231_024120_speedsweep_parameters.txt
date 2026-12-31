@@ -1,0 +1,73 @@
+MODE 2 SPEED SWEEP - PARAMETERS
+Last updated: 2026-12-31 02:46:11
+
+MEASURED BEFORE THE SWEEP
+  rail A              494  psi
+  rail B             1508  psi
+  torque at rest   -0.093  N m, Maxon off (not subtracted from the data)
+
+TIMING (ms unless noted; the same for every speed)
+  byp_lead            100  bypass closes -> SSV shifts
+  ssv_to_prv            5  SSV shifts -> PRV switches (negative: PRV first)
+  prv_dead              0  old PRV coil off -> new PRV coil on
+  byp_gap               0  SSV centres -> bypass may open
+  dwell               500  pause on the new rail
+  motor               400  SSV backstop in the chamber runs, counted from when both valves have switched
+  pullin              200  full coil power at switch-on
+  prv_boost           100  PRV switch-on boost
+  fast_off              0  reverse pulse at switch-off
+  event_us            100  us, event pulse length
+  eq_lead              50  the SSV centres this early, from the pressure slope
+  eq_min               50  starts watching the pressure this long after both valves switched
+  eq_band              30  psi, SSV centres this close to the new rail
+
+RUN SETTINGS
+  soft_mode             2  2 = soft switch with the new rail connected
+  switches              6  per speed (odd = to rail B, even = to rail A)
+  logging            1000  Hz
+  maxon settle          3  s at each speed before the run
+  p_max              2000  psi, everything off above this (chamber runs; newest firmware only)
+  p_max rail         3000  psi, the same in the rail runs
+  maxLinePsi         3000  psi, no faster speeds above this estimated line peak
+  SSV centring   chamber runs: by pressure (ssv_auto); rail runs: the times of the chamber run
+  port           COM7
+
+PER SPEED (SSV time = from when both valves have switched to the SSV-off command)
+  rpm set  SSV time up  SSV time dn  backstop  rpm chamber  rpm rail   SSV time, every switch (ms)
+      600          154          116         0         -565      -565   [154 116 154 116 136 71]
+      700          110          113         0         -650      -649   [119 113 106 114 110 103]
+      800          112          106         0         -739      -739   [103 106 112 107 115 71]
+      900          102          104         0         -830      -828   [102 104 79 106 102 97]
+     1000           96           91         0         -919      -919   [96 85 94 91 99 93]
+     1100           96           70         0        -1007     -1003   [95 72 99 69 96 70]
+     1200           72           71         0        -1094     -1099   [90 73 72 71 68 70]
+     1300           74           71         0        -1188     -1183   [94 72 74 66 59 71]
+     1400           66           69         0        -1282     -1274   [73 68 64 70 66 69]
+     1500           61           69         0        -1370     -1355   [61 69 59 70 65 68]
+     1600          NaN          NaN       NaN          NaN       NaN   []
+  NaN = not recorded (yet). backstop = switches ended by the backstop instead of by pressure.
+  rpm chamber / rail = mean measured speed of the whole run.
+
+FILES
+   600 rpm  chamber: 20261231_024142_cycle_a_6_auto_A494_B1508psi_-565rpm.mat
+            rail:    20261231_024411_cycle_a_6_rail_A494_B1508psi_-565rpm.mat
+   700 rpm  chamber: 20261231_024153_cycle_a_6_auto_A494_B1508psi_-650rpm.mat
+            rail:    20261231_024423_cycle_a_6_rail_A494_B1508psi_-649rpm.mat
+   800 rpm  chamber: 20261231_024204_cycle_a_6_auto_A494_B1508psi_-739rpm.mat
+            rail:    20261231_024436_cycle_a_6_rail_A494_B1508psi_-739rpm.mat
+   900 rpm  chamber: 20261231_024216_cycle_a_6_auto_A494_B1508psi_-830rpm.mat
+            rail:    20261231_024448_cycle_a_6_rail_A494_B1508psi_-828rpm.mat
+  1000 rpm  chamber: 20261231_024228_cycle_a_6_auto_A494_B1508psi_-919rpm.mat
+            rail:    20261231_024500_cycle_a_6_rail_A494_B1508psi_-919rpm.mat
+  1100 rpm  chamber: 20261231_024239_cycle_a_6_auto_A494_B1508psi_-1007rpm.mat
+            rail:    20261231_024512_cycle_a_6_rail_A494_B1508psi_-1003rpm.mat
+  1200 rpm  chamber: 20261231_024251_cycle_a_6_auto_A494_B1508psi_-1094rpm.mat
+            rail:    20261231_024524_cycle_a_6_rail_A494_B1508psi_-1099rpm.mat
+  1300 rpm  chamber: 20261231_024302_cycle_a_6_auto_A494_B1508psi_-1188rpm.mat
+            rail:    20261231_024535_cycle_a_6_rail_A494_B1508psi_-1183rpm.mat
+  1400 rpm  chamber: 20261231_024314_cycle_a_6_auto_A494_B1508psi_-1282rpm.mat
+            rail:    20261231_024547_cycle_a_6_rail_A494_B1508psi_-1274rpm.mat
+  1500 rpm  chamber: 20261231_024325_cycle_a_6_auto_A494_B1508psi_-1370rpm.mat
+            rail:    20261231_024559_cycle_a_6_rail_A494_B1508psi_-1355rpm.mat
+  1600 rpm  chamber: 
+            rail:    

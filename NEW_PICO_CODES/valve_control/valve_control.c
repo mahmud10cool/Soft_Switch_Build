@@ -8,7 +8,8 @@
 //
 // TEMPORARY "control + DAQ" version (2026-12-23): besides the valves and the Maxon,
 // this Pico logs chamber pressure (GP26), ESCON speed (GP27, AnOUT2) and ESCON
-// current (GP28, AnOUT1) at p_hz during every sequence and during "rec <ms>",
+// Futek torque (GP28, via the LT1006 circuit; was ESCON current until 2026-12-27)
+// at p_hz during every sequence and during "rec <ms>",
 // then prints them as CSV between CSV_BEGIN and CSV_END. Rail pressure is not read.
 // The control-only version is in the pico_valve_control folder.
 //
@@ -54,6 +55,37 @@
 #include "pico/stdlib.h"
 
 #include "config.h"
+
+// Pressure-triggered SSV centring (defaults so an older config.h still builds).
+#ifndef DEF_RAIL_A_PSI
+#define DEF_RAIL_A_PSI      0
+#endif
+#ifndef DEF_RAIL_B_PSI
+#define DEF_RAIL_B_PSI    500
+#endif
+#ifndef DEF_EQ_BAND_PSI
+#define DEF_EQ_BAND_PSI    30
+#endif
+#ifndef DEF_EQ_LEAD_MS
+#define DEF_EQ_LEAD_MS     50
+#endif
+#ifndef DEF_EQ_MIN_MS
+#define DEF_EQ_MIN_MS      30
+#endif
+
+// Futek torque on GP28 (defaults so an older config.h still builds).
+#ifndef PIN_TORQUE_IN
+#define PIN_TORQUE_IN       28
+#endif
+#ifndef ADC_CH_TORQUE
+#define ADC_CH_TORQUE        2
+#endif
+#ifndef TORQUE_V0_V
+#define TORQUE_V0_V      1.620f   // LT1006 output at zero torque (= 3V3 / 2)
+#endif
+#ifndef TORQUE_NM_PER_V
+#define TORQUE_NM_PER_V  -2.000f  // 20 N m / 5 V / gain 2, inverted by the circuit
+#endif
 
 // Maxon / ESCON 50/5 (defaults so an older config.h still builds).
 #ifndef PIN_ESCON_SPEED
@@ -198,14 +230,21 @@ typedef struct {
     const char *help;
 } param_t;
 
-enum { P_P_HZ, P_P_POST, P_P_LOG, P_BYP_LEAD, P_SSV_TO_PRV, P_PRV_DEAD, P_MOTOR, P_BYP_GAP, P_PULLIN, P_HOLD, P_FAST_OFF,
+enum { P_SSV_AUTO, P_RAIL_A_PSI, P_RAIL_B_PSI, P_EQ_BAND, P_EQ_LEAD, P_EQ_MIN,
+       P_P_HZ, P_P_POST, P_P_LOG, P_BYP_LEAD, P_SSV_TO_PRV, P_PRV_DEAD, P_MOTOR, P_BYP_GAP, P_PULLIN, P_HOLD, P_FAST_OFF,
        P_EVENT_US, P_SSV_SWAP, P_DWELL, P_CYCLES, P_PRV_DUTY, P_PRV_BOOST, P_BYP_SWAP, P_BYP_HOLD_CLOSED,
        P_MAXON_MAX, NUM_PARAMS };
 
 static param_t params[NUM_PARAMS] = {
-    [P_P_HZ]       = {"p_hz",       DEF_P_HZ, 10, 2000, "Hz, logging rate (chamber, speed, current)"},
+    [P_P_HZ]       = {"p_hz",       DEF_P_HZ, 10, 2000, "Hz, logging rate (chamber, speed, torque)"},
     [P_P_POST]     = {"p_post",     DEF_P_POST_MS, 0, 10000, "ms, keep logging after a sequence ends"},
     [P_P_LOG]      = {"p_log",      1, 0, 1, "1: log during sequences and print CSV"},
+    [P_SSV_AUTO]   = {"ssv_auto",   0, 0, 1, "1: centre the SSV when chamber reaches the new rail's psi ('motor' = backstop)"},
+    [P_RAIL_A_PSI] = {"rail_a_psi", DEF_RAIL_A_PSI, 0, 10000, "psi, ssv_auto: pressure of rail A (not measured: set it)"},
+    [P_RAIL_B_PSI] = {"rail_b_psi", DEF_RAIL_B_PSI, 0, 10000, "psi, ssv_auto: pressure of rail B (not measured: set it)"},
+    [P_EQ_BAND]    = {"eq_band",    DEF_EQ_BAND_PSI, 0, 2000, "psi, ssv_auto: centre when this close to the rail psi"},
+    [P_EQ_LEAD]    = {"eq_lead",    DEF_EQ_LEAD_MS, 0, 300, "ms, ssv_auto: centre this early (SSV closing delay), from the slope"},
+    [P_EQ_MIN]     = {"eq_min",     DEF_EQ_MIN_MS, 0, 2000, "ms, ssv_auto: start watching this long after SSV + PRV switched"},
     [P_BYP_LEAD]   = {"byp_lead",   DEF_BYP_LEAD_MS, 0, 5000, "ms, bypass closed -> SSV shift"},
     [P_SSV_TO_PRV] = {"ssv_to_prv", DEF_SSV_TO_PRV_MS, -5000, 60000, "ms, SSV shift -> PRV switch (negative: PRV first)"},
     [P_PRV_DEAD]   = {"prv_dead",   DEF_PRV_DEAD_MS, 0, 5000, "ms, old PRV coil off -> new PRV coil on"},
@@ -441,7 +480,7 @@ static void cmd_maxon(const char *a1) {
 }
 
 // ---------------------------------------------------------------------------
-// Logging: chamber pressure, ESCON speed and current (ADC0..2)
+// Logging: chamber pressure, ESCON speed and Futek torque (ADC0..2)
 // ---------------------------------------------------------------------------
 _Static_assert(D_OVERSAMPLE >= 1 && D_OVERSAMPLE <= 16, "D_OVERSAMPLE must be 1..16 (16-bit sums)");
 typedef struct __attribute__((packed)) { uint32_t t_us; uint16_t ch, spd, cur; } dsample_t;  // sums of D_OVERSAMPLE reads
@@ -466,8 +505,15 @@ static float chamber_psi(float v) { return v * P_CHAMBER_SCALE + p_off_chamber; 
 static float aout_scale(float v, float lo, float hi) {
     return lo + (v - ESCON_AOUT_V0) * (hi - lo) / (ESCON_AOUT_V1 - ESCON_AOUT_V0);
 }
-static float speed_rpm(float v) { return aout_scale(v, ESCON_SPEED_AT_V0, ESCON_SPEED_AT_V1); }
-static float current_a(float v) { return aout_scale(v, ESCON_CURRENT_AT_V0, ESCON_CURRENT_AT_V1); }
+#ifndef ESCON_SPEED_OFFSET_RPM
+#define ESCON_SPEED_OFFSET_RPM 0.0f
+#endif
+static float speed_off_rpm = ESCON_SPEED_OFFSET_RPM;   // "zero s" sets it: reading with the shaft still
+static float speed_rpm(float v) { return aout_scale(v, ESCON_SPEED_AT_V0, ESCON_SPEED_AT_V1) - speed_off_rpm; }
+// Futek TRS600 (20 N m = 5 V) through the LT1006 (gain -2 around TORQUE_V0):
+// V = V0 - 2 x Vfutek, so torque = (V - V0) x TORQUE_NM_PER_V. "zero t" sets V0.
+static float torque_v0 = TORQUE_V0_V;
+static float torque_nm(float v) { return (v - torque_v0) * TORQUE_NM_PER_V; }
 
 static bool dlog_tick(repeating_timer_t *rt) {
     (void)rt;
@@ -476,7 +522,7 @@ static bool dlog_tick(repeating_timer_t *rt) {
     uint64_t now = time_us_64();
     uint16_t c = (uint16_t)adc_sum(ADC_CH_CHAMBER, D_OVERSAMPLE);   // 8 x 4095 fits 16 bits
     uint16_t sp = (uint16_t)adc_sum(ADC_CH_SPEED, D_OVERSAMPLE);
-    uint16_t cu = (uint16_t)adc_sum(ADC_CH_CURRENT, D_OVERSAMPLE);
+    uint16_t cu = (uint16_t)adc_sum(ADC_CH_TORQUE, D_OVERSAMPLE);
     dlog_buf[n] = (dsample_t){(uint32_t)(now - dlog_t0), c, sp, cu};
     dlog_n = n + 1;
     return true;
@@ -504,13 +550,13 @@ static void dlog_dump(const char *name) {
     uint32_t n = dlog_n;
     printf("\nCSV_BEGIN %s, %ld Hz, %lu samples%s\n", name, (long)PRM(P_P_HZ), (unsigned long)n,
            dlog_overflow ? " (buffer full, log truncated)" : "");
-    printf("t_us,chamber_psi,speed_rpm,current_a\n");
+    printf("t_us,chamber_psi,speed_rpm,torque_nm\n");
     for (uint32_t i = 0; i < n; i++) {
         dsample_t *d = &dlog_buf[i];
         printf("%lu,%.1f,%.1f,%.3f\n", (unsigned long)d->t_us,
                (double)chamber_psi(sum_to_v(d->ch, D_OVERSAMPLE)),
                (double)speed_rpm(sum_to_v(d->spd, D_OVERSAMPLE)),
-               (double)current_a(sum_to_v(d->cur, D_OVERSAMPLE)));
+               (double)torque_nm(sum_to_v(d->cur, D_OVERSAMPLE)));
         if ((i & 63) == 0) watchdog_update();
     }
     printf("CSV_END\n> ");
@@ -526,11 +572,11 @@ static void print_readings(void) {
     } else {
         vc = sum_to_v(adc_sum(ADC_CH_CHAMBER, 64), 64);
         vs = sum_to_v(adc_sum(ADC_CH_SPEED, 64), 64);
-        vi = sum_to_v(adc_sum(ADC_CH_CURRENT, 64), 64);
+        vi = sum_to_v(adc_sum(ADC_CH_TORQUE, 64), 64);
     }
-    printf("chamber %8.1f psi (%.3f V)  speed %7.1f rpm (%.3f V)  current %6.3f A (%.3f V)\n",
+    printf("chamber %8.1f psi (%.3f V)  speed %7.1f rpm (%.3f V)  torque %6.3f N m (%.3f V)\n",
            (double)chamber_psi(vc), (double)vc, (double)speed_rpm(vs), (double)vs,
-           (double)current_a(vi), (double)vi);
+           (double)torque_nm(vi), (double)vi);
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +584,7 @@ static void print_readings(void) {
 // ---------------------------------------------------------------------------
 #define MAX_STEPS (12 * MAX_CYCLE_N + 16)
 #define STEP_END   (-1)   // end marker
+#define STEP_EQ    (-2)   // ssv_auto: wait until chamber reaches the rail psi (aux_us = backstop)
 #define MAX_LOG   MAX_STEPS
 
 typedef struct {
@@ -545,6 +592,8 @@ typedef struct {
     int8_t coil;        // coil_id_t or STEP_END
     bool on;
     uint8_t tag;        // switch number within a cycle (0 = setup / single)
+    int64_t aux_us;     // STEP_EQ: backstop time
+    int32_t target;     // STEP_EQ: rail psi to reach
 } step_t;
 
 typedef struct {
@@ -562,6 +611,8 @@ static struct {
     uint64_t t0;
     log_t log[MAX_LOG];
     int nlog;
+    uint64_t shift;     // time saved by early ssv_auto triggers (later steps move up)
+    bool waiting;
 } seq;
 
 static uint64_t event_clear_at;
@@ -577,7 +628,7 @@ static uint8_t seq_tag;
 
 static void seq_add(int64_t t_ms, int coil, bool on) {
     if (seq.n >= MAX_STEPS) return;
-    seq.steps[seq.n++] = (step_t){t_ms * 1000, (int8_t)coil, on, seq_tag};
+    seq.steps[seq.n++] = (step_t){t_ms * 1000, (int8_t)coil, on, seq_tag, 0, 0};
 }
 
 static int cmp_step(const void *a, const void *b) {
@@ -603,7 +654,10 @@ static void seq_start(void) {
     int64_t tmin = 0;
     for (int i = 0; i < seq.n; i++)
         if (seq.steps[i].t_us < tmin) tmin = seq.steps[i].t_us;
-    for (int i = 0; i < seq.n; i++) seq.steps[i].t_us -= tmin;
+    for (int i = 0; i < seq.n; i++) {
+        seq.steps[i].t_us -= tmin;
+        if (seq.steps[i].coil == STEP_EQ) seq.steps[i].aux_us -= tmin;
+    }
     qsort(seq.steps, seq.n, sizeof(step_t), cmp_step);
     seq.idx = 0;
     seq.nlog = 0;
@@ -622,7 +676,11 @@ static void seq_print_log(bool aborted) {
             printf("  #%-2u ", seq.log[i].tag);
         else
             printf("      ");
-        printf("t = %10lld us  %-6s %s\n", (long long)seq.log[i].t_us,
+        if (seq.log[i].coil == STEP_EQ)
+            printf("t = %10lld us  EQ     %s\n", (long long)seq.log[i].t_us,
+                   seq.log[i].on ? "trigger (chamber reached rail psi)" : "backstop (motor time)");
+        else
+            printf("t = %10lld us  %-6s %s\n", (long long)seq.log[i].t_us,
                    coils[seq.log[i].coil].name, seq.log[i].on ? "ON" : "off");
     }
     printf("State: PRV %s, SSV %s, bypass %s\n> ", pos_name(prv_pos()), pos_name(ssv_pos()),
@@ -634,12 +692,63 @@ static void seq_log(uint64_t t, const step_t *s, bool on) {
         seq.log[seq.nlog++] = (log_t){(int64_t)(t - seq.t0), s->coil, on, s->tag};
 }
 
+// ssv_auto: chamber pressure from the logger's newest sample (or the ADC), with the
+// pressure predicted eq_lead ms ahead from its slope, to allow for the SSV closing delay.
+#define EQ_HIST 10
+static struct {
+    int dir;                       // +1: rising towards target, -1: falling
+    uint32_t last_n;
+    float p[EQ_HIST]; uint64_t t[EQ_HIST]; int k, cnt;
+} eq;
+
+static bool eq_check(uint64_t now, float target) {
+    float v;
+    uint32_t n = dlog_n;
+    if (dlog_running) {
+        if (n == 0 || n == eq.last_n) return false;
+        eq.last_n = n;
+        v = sum_to_v(dlog_buf[n - 1].ch, D_OVERSAMPLE);
+        now = dlog_t0 + dlog_buf[n - 1].t_us;
+    } else {
+        v = sum_to_v(adc_sum(ADC_CH_CHAMBER, 8), 8);
+    }
+    float p = chamber_psi(v);
+    if (eq.dir == 0) eq.dir = (target >= p) ? 1 : -1;     // direction set by the first sample
+    eq.p[eq.k] = p; eq.t[eq.k] = now; eq.k = (eq.k + 1) % EQ_HIST;
+    if (eq.cnt < EQ_HIST) eq.cnt++;
+    float pred = p;
+    if (eq.cnt == EQ_HIST) {
+        int old = eq.k;                                     // oldest entry
+        float dt = (float)(now - eq.t[old]) * 1e-6f;
+        if (dt > 0) pred = p + (p - eq.p[old]) / dt * (float)PRM(P_EQ_LEAD) * 1e-3f;
+    }
+    float band = (float)PRM(P_EQ_BAND);
+    return eq.dir > 0 ? pred >= target - band : pred <= target + band;
+}
+
 static void seq_service(uint64_t now) {
     if (!seq.active) return;
     while (seq.idx < seq.n) {
         step_t *s = &seq.steps[seq.idx];
-        if (now < seq.t0 + (uint64_t)s->t_us) break;
+        if (now < seq.t0 + (uint64_t)s->t_us - seq.shift) break;
         uint64_t t = time_us_64();
+        if (s->coil == STEP_EQ) {
+            if (!seq.waiting) { seq.waiting = true; memset(&eq, 0, sizeof eq); eq.last_n = UINT32_MAX; }
+            uint64_t back = seq.t0 + (uint64_t)s->aux_us - seq.shift;
+            if (t >= back) {                                // backstop: 'motor' time used up
+                seq.waiting = false; seq.idx++;
+                seq_log(t, s, false);
+                continue;
+            }
+            if (eq_check(t, (float)s->target)) {           // reached: pull later steps forward
+                seq.shift += back - t;
+                seq.waiting = false; seq.idx++;
+                seq_log(t, s, true);
+                event_pulse(t);
+                continue;
+            }
+            break;
+        }
         seq.idx++;
         if (s->coil >= 0) {
             coil_set((coil_id_t)s->coil, s->on, t);
@@ -747,7 +856,13 @@ static int64_t queue_soft(plan_t *p, int64_t t, pos_t rail) {
     if (p->prv != POS_OFF) t_prv += PRM(P_PRV_DEAD);
     p->prv = rail;
     t = t_ssv > t_prv ? t_ssv : t_prv;               // both switched
-    t += PRM(P_MOTOR);
+    int64_t t_back = t + PRM(P_MOTOR);
+    if (PRM(P_SSV_AUTO) && PRM(P_MOTOR) > PRM(P_EQ_MIN)) {
+        seq_add(t + PRM(P_EQ_MIN), STEP_EQ, false);
+        seq.steps[seq.n - 1].aux_us = t_back * 1000;
+        seq.steps[seq.n - 1].target = rail == POS_A ? PRM(P_RAIL_A_PSI) : PRM(P_RAIL_B_PSI);
+    }
+    t = t_back;
     queue_two_coil(COIL_SSV_A, COIL_SSV_B, st, POS_OFF, t, 0);
     p->ssv = POS_OFF;
     t += PRM(P_BYP_GAP);
@@ -872,9 +987,11 @@ static void print_help(void) {
         "  maxon         show the Maxon state\n"
         "  stop          all valves off + Maxon disabled (also: STOP button)\n"
         "  status        show valve states and parameters\n"
-        "  p             print chamber pressure, Maxon speed and current now\n"
+        "  p             print chamber pressure, Maxon speed and torque now\n"
         "  watch         toggle a 5 Hz printout of those\n"
-        "  zero          take the present chamber reading as 0 psi (vent it first)\n"
+        "  zero [p|s|t]  take the present reading as 0: p = chamber (vent it first),\n"
+        "                s = speed (shaft still), t = torque (shaft unloaded, Maxon off);\n"
+        "                no letter = all three\n"
         "  rec <ms>      log for <ms> without moving any valve (e.g. a Maxon run)\n"
         "  set <name> <value>   change a parameter (until reset)\n"
         "  TRIGGER button = soft switch to the other rail\n");
@@ -930,11 +1047,29 @@ static void handle_line(char *line) {
         printf("watch %s\n", watch_on ? "on (type watch again to stop)" : "off");
     }
     else if (!strcmp(cmd, "zero")) {
+        bool zp = !a1 || !strcmp(a1, "p"), zt = !a1 || !strcmp(a1, "t"), zs = !a1 || !strcmp(a1, "s");
         if (dlog_running) printf("Busy: log recording\n");
+        else if (!zp && !zt && !zs) printf("zero, zero p (chamber), zero s (speed) or zero t (torque)\n");
         else {
-            float vc = sum_to_v(adc_sum(ADC_CH_CHAMBER, 64), 64);
-            p_off_chamber = -vc * P_CHAMBER_SCALE;
-            printf("Zeroed: chamber offset %.1f psi (until reset)\n", (double)p_off_chamber);
+            if (zp) {
+                float vc = sum_to_v(adc_sum(ADC_CH_CHAMBER, 64), 64);
+                p_off_chamber = -vc * P_CHAMBER_SCALE;
+                printf("Zeroed: chamber offset %.1f psi (until reset)\n", (double)p_off_chamber);
+            }
+            if (zs) {
+                float v = 0;
+                for (int k = 0; k < 16; k++) v += sum_to_v(adc_sum(ADC_CH_SPEED, 16), 16) / 16.0f;
+                speed_off_rpm = aout_scale(v, ESCON_SPEED_AT_V0, ESCON_SPEED_AT_V1);
+                printf("Zeroed: speed offset %.1f rpm (%.4f V at rest; until reset)\n",
+                       (double)speed_off_rpm, (double)v);
+            }
+            if (zt) {
+                float v = 0;
+                for (int k = 0; k < 16; k++) v += sum_to_v(adc_sum(ADC_CH_TORQUE, 16), 16) / 16.0f;
+                torque_v0 = v;
+                printf("Zeroed: torque V0 = %.4f V (was %.4f in config.h; until reset)\n",
+                       (double)torque_v0, (double)TORQUE_V0_V);
+            }
         }
     }
     else if (!strcmp(cmd, "rec") && a1) {
@@ -1034,7 +1169,7 @@ int main(void) {
     adc_init();
     adc_gpio_init(PIN_P_CHAMBER);
     adc_gpio_init(PIN_ESCON_SPEED_IN);
-    adc_gpio_init(PIN_ESCON_CURRENT_IN);
+    adc_gpio_init(PIN_TORQUE_IN);
     out_init(PIN_BYP_SLP, 1);           // keep Pololu awake (PWM low = brake)
     out_init(PIN_BYP2_SLP, 1);
     out_init(PIN_SYNC, 0);

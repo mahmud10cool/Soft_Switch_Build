@@ -63,11 +63,11 @@
 // ---------------------------------------------------------------------------
 #define PIN_P_CHAMBER        26   // [31] ADC0 <- Trafag chamber, white wire (direct or via divider)
 #define PIN_ESCON_SPEED_IN   27   // [32] ADC1 <- 10 k <- ESCON J6 pin 6 AnOUT2 (10 nF to GND at Pico)
-#define PIN_ESCON_CURRENT_IN 28   // [34] ADC2 <- 10 k <- ESCON J6 pin 5 AnOUT1 (10 nF to GND at Pico)
+#define PIN_TORQUE_IN        28   // [34] ADC2 <- 10 k <- LT1006 pin 6 (Futek torque circuit)
 #define ADC_CH_CHAMBER        0
 #define ADC_CH_SPEED          1
-#define ADC_CH_CURRENT        2
-#define ADC_VREF_V         3.24f   // measure the Pico's 3V3 pin and put the real value here
+#define ADC_CH_TORQUE         2
+#define ADC_VREF_V         3.26f   // measure the Pico's 3V3 pin and put the real value here
 
 // Chamber psi = V at pin x P_CHAMBER_SCALE + offset ("zero" sets the offset).
 //   Trafag straight to GP26:          2000.0f  (0-5 V = 0-10 000 psi)
@@ -80,8 +80,14 @@
 #define ESCON_AOUT_V1         3.3f
 #define ESCON_SPEED_AT_V0  -2500.0f   // AnOUT2 actual speed, rpm
 #define ESCON_SPEED_AT_V1   2500.0f
-#define ESCON_CURRENT_AT_V0  -10.0f   // AnOUT1 actual current, A
-#define ESCON_CURRENT_AT_V1   10.0f
+
+// Futek TRS600 torque (20 N m = 5 V) through the LT1006 board (futek_lt1006_simple.png):
+// V at GP28 = V0 - 2 x Vfutek, so torque (N m) = (V - TORQUE_V0_V) x TORQUE_NM_PER_V.
+// Range about +-3.2 N m; beyond that the output stops at 0 V or 3.3 V.
+// TORQUE_V0_V: measure LT1006 pin 6 with no torque (or type "zero t" each power-up).
+// TORQUE_NM_PER_V: -2.0; make it +2.0f if the torque sign comes out the wrong way.
+#define TORQUE_V0_V        1.620f
+#define TORQUE_NM_PER_V   -2.000f
 
 #define D_OVERSAMPLE           8    // ADC reads averaged per logged value (max 16)
 #define DEF_P_HZ            1000    // logging rate

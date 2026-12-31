@@ -1,0 +1,2 @@
+speed_cmd_rpm,speed_rpm,up_ms,up_std_ms,down_ms,down_std_ms,bad_switches,ssv_open_up_ms,ssv_open_down_ms,mismatch_up_psi,mismatch_down_psi,overshoot_up_psi,overshoot_down_psi,friction_A492_Nm,friction_B1505_Nm,speed_dwell_rpm
+600,534.136870229007,125.5,0.70710678118647,137,11.3137084989845,0,159.517,158.522,-377.22,329.09,0,0,0.231504783333333,0.29089805,560.2834

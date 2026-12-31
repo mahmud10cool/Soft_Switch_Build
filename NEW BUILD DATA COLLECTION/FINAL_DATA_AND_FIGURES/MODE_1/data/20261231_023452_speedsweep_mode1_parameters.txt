@@ -1,0 +1,69 @@
+MODE 1 SPEED SWEEP - PARAMETERS
+Last updated: 2026-12-31 02:39:41
+
+MEASURED BEFORE THE SWEEP
+  rail A              497  psi
+  rail B             1511  psi
+  torque at rest   -0.098  N m, Maxon off (not subtracted from the data)
+
+TIMING (ms unless noted; the same for every speed)
+  byp_lead            100  bypass closes -> SSV shifts
+  prv_to_byp           30  PRV command -> bypass opens (never before the SSV-off command)
+  prv_dead              0  old PRV coil off -> new PRV coil on
+  byp_gap               0  SSV centres -> bypass may open
+  dwell               500  pause on the new rail
+  motor               400  backstop, only used with the pressure trigger
+  pullin              200  full coil power at switch-on
+  prv_boost           100  PRV switch-on boost
+  fast_off              0  reverse pulse at switch-off
+  event_us            100  us, event pulse length
+  eq_lead              50  pressure trigger only
+  eq_min               50  pressure trigger only
+  eq_band              30  psi, pressure trigger only
+
+RUN SETTINGS
+  soft_mode             1  1 = precompression / decompression
+  switches              6  per speed (odd = to rail B, even = to rail A)
+  logging            1000  Hz
+  maxon settle          3  s at each speed before the run
+  p_max              2000  psi, everything off above this (chamber runs)
+  p_max rail         3000  psi, the same in the rail runs
+  maxLinePsi         3000  psi, no faster speeds above this estimated line peak
+  corrGain              0  share of the SSV time correction (0 = times repeated as they were)
+  minSsvMs             30  ms, shortest SSV-on time allowed
+  rail runs             1  1 = yes, 0 = no
+  SSV times from 20261231_021639_speedsweep_mode1
+  port           COM7
+
+PER SPEED (SSV on = SSV-on to SSV-off command; ssv_to_prv < 0 = PRV command that long before SSV off)
+  rpm set  ssv_to_prv   SSV on up   SSV on dn  rpm chamber  rpm rail   SSV on, every switch (ms)
+      600         -35         203         214         -514      -508   [203 214 203 214 203 214]
+      700         -35         172         180         -596      -594   [172 180 172 180 172 180]
+      800         -35         150         160         -682      -684   [150 160 150 160 150 160]
+      900         -35         135         141         -772      -771   [135 141 135 141 135 141]
+     1000         -35         123         128         -855      -861   [123 128 123 128 123 128]
+     1100         -35         109         118         -944      -955   [109 118 109 118 109 118]
+     1200         -35         102         108        -1032     -1040   [102 108 102 108 102 108]
+     1300         -35          94         101        -1121     -1125   [94 101 94 101 94 101]
+     1400         -35          88          95        -1206     -1215   [88 95 88 95 88 95]
+  NaN = not recorded (yet). rpm chamber / rail = mean measured speed of the whole run.
+
+FILES
+   600 rpm  chamber: 20261231_023514_cycle_a_6_m1fix_A497_B1511psi_-514rpm.mat
+            rail:    20261231_023750_cycle_a_6_m1rail_A497_B1511psi_-508rpm.mat
+   700 rpm  chamber: 20261231_023530_cycle_a_6_m1fix_A497_B1511psi_-596rpm.mat
+            rail:    20261231_023803_cycle_a_6_m1rail_A497_B1511psi_-594rpm.mat
+   800 rpm  chamber: 20261231_023545_cycle_a_6_m1fix_A497_B1511psi_-682rpm.mat
+            rail:    20261231_023816_cycle_a_6_m1rail_A497_B1511psi_-684rpm.mat
+   900 rpm  chamber: 20261231_023600_cycle_a_6_m1fix_A497_B1511psi_-772rpm.mat
+            rail:    20261231_023828_cycle_a_6_m1rail_A497_B1511psi_-771rpm.mat
+  1000 rpm  chamber: 20261231_023615_cycle_a_6_m1fix_A497_B1511psi_-855rpm.mat
+            rail:    20261231_023840_cycle_a_6_m1rail_A497_B1511psi_-861rpm.mat
+  1100 rpm  chamber: 20261231_023630_cycle_a_6_m1fix_A497_B1511psi_-944rpm.mat
+            rail:    20261231_023853_cycle_a_6_m1rail_A497_B1511psi_-955rpm.mat
+  1200 rpm  chamber: 20261231_023645_cycle_a_6_m1fix_A497_B1511psi_-1032rpm.mat
+            rail:    20261231_023905_cycle_a_6_m1rail_A497_B1511psi_-1040rpm.mat
+  1300 rpm  chamber: 20261231_023659_cycle_a_6_m1fix_A497_B1511psi_-1121rpm.mat
+            rail:    20261231_023917_cycle_a_6_m1rail_A497_B1511psi_-1125rpm.mat
+  1400 rpm  chamber: 20261231_023714_cycle_a_6_m1fix_A497_B1511psi_-1206rpm.mat
+            rail:    20261231_023929_cycle_a_6_m1rail_A497_B1511psi_-1215rpm.mat
